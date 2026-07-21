@@ -1,4 +1,4 @@
-from TaskTonic import ttTonic, ttFormula, ttTimerRepeat, ttTimerSingleShot
+from TaskTonic import ttTonic, ttFormula, ttTimerRepeat, ttTimerSingleShot, ttLog
 from TaskTonic.ttTonicStore.ttNetworking import TcpStrSocketHandler
 import time
 
@@ -85,7 +85,7 @@ class ChatServer(ttTonic):
 class NetworkApp(ttFormula):
     def creating_formula(self):
         return (
-            ('tasktonic/log/to', 'screen'),
+            ('tasktonic/log/to', 'ip'),
             ('tasktonic/log/default', 'full'),
         )
 

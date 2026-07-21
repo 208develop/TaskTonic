@@ -14,6 +14,8 @@ The core philosophy is based on the **Tonic**. Think of your running application
 *   **The Rule:** A Sparkle must be short-lived. If one bubble takes too long to rise (blocking code), the flow stops, and the fizz goes flat. In practice, this is rarely an issue, as most software processes are reactive chains of short events.
 
 This architecture allows you to write highly responsive, concurrent applications (like UIs or IoT controllers) without the race conditions and headaches of traditional multi-threading.
+And as a bonus testing and documenting is integrated the easy way.
+
 
 ---
 
@@ -21,12 +23,13 @@ This architecture allows you to write highly responsive, concurrent applications
 
 The framework is built on a strict hierarchy of classes.
 
-| Component | Class | Description |
-| :--- | :--- | :--- |
+| Component | Class | Description                                                                                                                                              |
+| :--- | :--- |:---------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **Liquid** | `ttLiquid` | The base substance. It handles identity, hierarchy (parent/child relationships), and lifecycle management in the `Ledger`. It is the passive foundation. |
-| **Tonic** | `ttTonic` | The active ingredient. Inherits from `ttLiquid`. It adds the ability to "sparkle" (execute code), manage state (State Machines), and log activity. |
-| **Catalyst** | `ttCatalyst` | The engine that makes the Tonic fizz. It owns the execution thread and the queue. It pulls Sparkles one by one and executes them. |
-| **Formula** | `ttFormula` | The recipe. The entry point of your application where you define the initial mix of Tonics and configuration settings. |
+| **Tonic** | `ttTonic` | The active ingredient. Inherits from `ttLiquid`. It adds the ability to "sparkle" (execute code), manage state (State Machines), and log activity.       |
+| **Catalyst** | `ttCatalyst` | The engine that makes the Tonic fizz. It owns the execution thread and the queue. It pulls Sparkles one by one and executes them.                        |
+| **Formula** | `ttFormula` | The recipe. The entry point of your application where you define the initial mix of Tonics and configuration settings.                                   |
+| **Distiller** | `ttDistiller` | The test and documentation engine. Write testscripts and know your fizz.                                                                                 |
 
 ---
 
@@ -127,10 +130,43 @@ Simply instantiate it. If it exists, you get the running instance.
 # In any other Tonic:
 my_db = Database() # Returns the existing Singleton
 ```
-
 ---
 
-## 6. Example: The Traffic Light
+## 6. Testing and documentation: the Distiller
+
+No testing, no trusting. And that can be difficult in concurrent coding. Use the Distiller to test your Tonics and generate documentation.
+```python
+from TaskTonic.ttTonicStore import ttDistillerFormula
+
+class MyTestApp(ttDistillerFormula):
+    # ... setup your test tonics ...
+    pass
+
+if __name__ == '__main__':
+    app = MyTestApp()
+    distiller = app.dist
+
+    # Define your contract and run the test
+    trace = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'stop_match_count': 1,
+        'tonics': {
+            'Device_Fast': {
+                'probes': ['cycle_count'],
+                'stop_on_probe': {'cycle_count': 1}
+            }
+        }
+    })
+
+    # Initialize the Markdown Report
+    distiller.md_create(title="Testing the Tonic")
+    distiller.md_add_txt("Start app and run to the end. Watch trace for output.")
+    distiller.md_add_trace_table(trace)
+    print(distiller.md_get_output())
+```
+---
+
+## 7. Example: The Traffic Light
 
 This example demonstrates `ttLiquid` hierarchy, Sparkles, and State Machine logic.
 

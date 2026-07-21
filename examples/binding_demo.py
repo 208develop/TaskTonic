@@ -2,7 +2,7 @@ from TaskTonic import *
 import json
 
 
-class E(ttLiquid):
+class L(ttLiquid):
     pass
 
 class T(ttTonic):

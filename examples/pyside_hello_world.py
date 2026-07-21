@@ -25,6 +25,7 @@ class ToggleGreetingWidget(ttPysideWidget):
 
     # --- STATE: IDLE ---
     def ttse_world__on_enter(self):
+        self.log('Set text to Hello World')
         self.lbl_text.setText("Hello World")
 
     def ttqt_world__btn_toggle__clicked(self):
@@ -32,6 +33,7 @@ class ToggleGreetingWidget(ttPysideWidget):
 
     # --- STATE: GREET ---
     def ttse_tasktonic__on_enter(self):
+        self.log('Set text to Hello TaskTonic')
         self.lbl_text.setText("Hello TaskTonic")
 
     def ttqt_tasktonic__btn_toggle__clicked(self):
@@ -56,8 +58,8 @@ class HelloPySideFormula(ttFormula):
 
     def creating_formula(self):
         return {
-            'tasktonic/log/to': 'ip',
-            'tasktonic/log/default': 'full',
+            'tasktonic/log/to': 'screen',
+            'tasktonic/log/default': ttLog.FULL,
         }
 
     def creating_main_catalyst(self):

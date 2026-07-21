@@ -131,7 +131,8 @@ if __name__ == "__main__":
         * **Catalyst (`ttCatalyst`):** Execution engine; pulls Sparkles from the queue sequentially.
         * **Formula (`ttFormula`):** Entry point; configures the app and initializes Tonics.
         * **State Machine:** Built-in transitions via `self.to_state('state_name')`.
-        * **Services:** Singletons defined by `_tt_is_service`.
+        * **Services:** Smart Singletons defined by `_tt_is_service`. They automatically perform application-level garbage collection and shut down when their last registered client finishes.
+        * **Distiller:** (`ttDistiller`): Analytical testing engine featuring advanced state-tracking, probe-monitoring via OR/AND logic contracts, and automated Markdown reporting.
         
         ## 2. Naming Conventions & Syntax Reference
         
@@ -141,7 +142,7 @@ if __name__ == "__main__":
         | `ttse__` | Event | Reactive trigger (e.g., timer, init) |
         | `tts__`  | Internal | Private logic for chunking tasks |
         | `_ttss__`| System | Lifecycle hooks |
-        | `p_s__n` | State-bound | `prefix_state__name` (e.g., `ttsc_idle__start`) |
+        | `<prefix_<state>__<name>` | State-bound | `prefix_state__name` (e.g., `ttsc_idle__start`) |
         | `ttqt__` | Specials | Use special sparkle when integrating a module (like PySide6)  |
         
         ## 3. Framework Best Practices (Must-Follow)
@@ -149,9 +150,9 @@ if __name__ == "__main__":
         | Category | Rule |
         | :--- | :--- |
         | **Concurrency** | NEVER block threads (`time.sleep`, heavy loops). Use `ttTimer` instead. |
-        | **Concurrency** | NO `asyncio`, `await`, or `threading.Lock`. TaskTonic is natively safe. |
+        | **Concurrency** | NO `asyncio`, `await`, or `threading.Lock` in user application code. TaskTonic is natively safe. |
         | **Concurrency** | If true multi-threading is required, spawn a dedicated ttCatalyst that runs in its own thread. Use this for blocking system calls or heavy CPU-bound tasks to keep the Main Catalyst responsive. |
-        | **Data** | Use `ttStore` and `Item` objects for reactive, shared state and data. |
+        | **Data** | Use `ttStore` and `Item` objects for reactive, shared state and data. Leverage `StoreLink` for alias trees and `*` or `**` for MQTT-style wildcard subscriptions.|
         | **State depending** | Use state machine transitions via `self.to_state('state_name')`, not all kinds of flags |
         | **State depending** | Don't se state machines when you don't need them, there not mandatory |
         | **Performance** | Chunk heavy CPU tasks into smaller Sparkles using iterators. |

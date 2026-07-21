@@ -28,7 +28,7 @@ class App(ttFormula):
     def creating_formula(self):
         return (
             ('tasktonic/project/name', 'TEST PROJECT'),
-            ('tasktonic/log/to', 'screen'),
+            ('tasktonic/log/to', 'off'),
             ('tasktonic/log/default', ttLog.FULL),
         )
 
@@ -43,5 +43,5 @@ app = App()
 distiller = app.main
 dut = app.dut
 
-distiller.stat_print(distiller.sparkle(timeout=5, contract={'probes': ['tonics_sparkling', 'infusions', 'finishing']}))
+distiller.stat_print(distiller.sparkle(timeout=5, contract={'probes': ['tonics_sparkling', 'infusions', 'life_cycle']}))
 print(ttLedger().sdump())

@@ -1,4 +1,4 @@
-from .ttDistiller import ttDistiller
+from .ttDistiller import ttDistiller, ttDistillerFormula
 from .ttStore import ttStore
 from .ttTimerScheduled import (ttTimerEveryYear, ttTimerEveryMonth, ttTimerEveryWeek, ttTimerEveryDay,
                                ttTimerEveryHour, ttTimerEveryMinute)

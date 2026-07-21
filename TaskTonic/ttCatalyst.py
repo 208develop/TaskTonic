@@ -16,6 +16,7 @@ class ttCatalyst(ttTonic):
     (the 'catalyst_queue') and controls the lifecycle of other Tonics. It pulls
     'sparkles' from the queue and executes them for the correct tonics
     """
+    _tt_force_log_mode = 'quiet'
 
     def __init__(self, name=None, log_mode=None, dont_start_yet=False):
         """
@@ -76,25 +77,41 @@ class ttCatalyst(ttTonic):
         self.sparkling = True
 
         # The loop continues as long as the Catalyst is in a sparkling state.
+
         while self.sparkling:
             reference = time.time()
             next_timer_expire = 0.0
+
             while next_timer_expire == 0.0:
-                next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60
+                next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60.0
+
+            # Shorten the timeout if garbage collection is pending
+            if self.ledger.cleanup_pending():
+                next_timer_expire = min(next_timer_expire, 0.001)
+
             try:
-                instance, sparkle, args, kwargs, sp_stck.source = self.catalyst_queue.get(timeout=next_timer_expire)
+                # Block until a sparkle arrives or the timer/cleanup timeout expires
+                queue_item = self.catalyst_queue.get(timeout=next_timer_expire)
+                instance, sparkle, args, kwargs, sp_stck.source = queue_item
+
                 sp_name = sparkle.__name__
                 sp_stck.push(instance, sp_name)
                 instance._execute_sparkle(sparkle, *args, **kwargs)
                 sp_stck.pop()
 
                 sp_stck.source = (instance, sp_name)
+
                 while self.extra_sparkles:
                     instance, sparkle, args, kwargs = self.extra_sparkles.pop(0)
                     sp_stck.push(instance, sparkle.__name__)
                     instance._execute_sparkle(sparkle, *args, **kwargs)
                     sp_stck.pop()
-            except queue.Empty: pass
+
+            except queue.Empty:
+                # Timeout reached: queue is empty. Perform cleanup if it was requested.
+                if self.ledger.cleanup_pending():
+                    self.ledger.do_cleanup()
+
 
     def _execute_extra_sparkle(self, instance, sparkle, *args, **kwargs):
         if hasattr(sparkle, '__func__'): sparkle = sparkle.__func__ # make an unbound method (without self)
@@ -122,6 +139,8 @@ class ttCatalyst(ttTonic):
         """
         if tonic_id in self.tonics_sparkling:
             self.tonics_sparkling.remove(tonic_id)
+
+        # print(f"Tonic {tonic_id} has been removed from Catalyst. (left {self.tonics_sparkling})")
         # self.log(f"Tonic {tonic_id} has been removed from Catalyst. (left {self.tonics_sparkling})")
 
         # If there are no more active tonics, or active tonics used by catalyst, the catalyst's job is done.
@@ -135,6 +154,6 @@ class ttCatalyst(ttTonic):
         self.finish()
 
     def _ttss__on_completion(self):
-        super()._ttss__on_completion()
-        # Setting this flag to False will terminate the sparkle loop.
+        print(f'Catalyst[{self.name}] completed')
         self.sparkling = False
+        super()._ttss__on_completion()

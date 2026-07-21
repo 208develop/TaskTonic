@@ -1,7 +1,7 @@
 from sys import prefix
 
 from .ttSparkleStack import ttSparkleStack
-from .ttLiquid import ttLiquid
+from .ttLiquid import ttLiquid, ttLC
 import re, threading, copy
 
 
@@ -31,13 +31,6 @@ class ttTonic(ttLiquid):
         self._sparkle_init()
 
     def _tt_post_init_action(self):
-        # Prevent _tt_post_init_action  to runs twice
-        # (e.g., due to the complex initialization order in ttPysideWidget
-        # involving metaclasses and multiple inheritance).
-        if getattr(self, '_post_init_done', False):
-            return
-        self._post_init_done = True
-        # -----------------------
         # bind to catalyst
         if not hasattr(self, 'catalyst_queue'):
             self.catalyst = \
@@ -51,10 +44,12 @@ class ttTonic(ttLiquid):
         super()._tt_post_init_action()
 
         # After initialization is completed, queue the synchronous startup sparkles.
-        if hasattr(self, '_ttss__on_start'):
-            self._ttss__on_start()
-        if hasattr(self, 'ttse__on_start'):
-            self.ttse__on_start()
+        self._ttss__tonic_startup()
+        self.ttse__on_start()
+        if self.state > -1:
+            self._ttss__init_state(self.state)
+            self.state = -1
+
 
         if hasattr(self, '_auto_bind'):
             for auto_bind in self._auto_bind:
@@ -170,7 +165,8 @@ class ttTonic(ttLiquid):
                                 args = tuple((arg if callable(arg) else copy.deepcopy(arg)) for arg in args)
                                 kwargs = {key: (value if callable(value) else copy.deepcopy(value))
                                           for key, value in kwargs.items()}
-                            self.catalyst_queue.put((self, create_executer(), args, kwargs, sp_stck.get_stack()))
+                            sp_stack = ttSparkleStack()
+                            self.catalyst_queue.put((self, create_executer(), args, kwargs, sp_stack.get_stack()))
                         return put_state_sparkle
 
                     # Bind the new put_state_sparkle function to the instance, making it a method.
@@ -207,7 +203,8 @@ class ttTonic(ttLiquid):
                                 args = tuple((arg if callable(arg) else copy.deepcopy(arg)) for arg in args)
                                 kwargs = {key: (value if callable(value) else copy.deepcopy(value))
                                           for key, value in kwargs.items()}
-                            self.catalyst_queue.put((self, _method, args, kwargs, sp_stck.get_stack()))
+                            sp_stack = ttSparkleStack()
+                            self.catalyst_queue.put((self, _method, args, kwargs, sp_stack.get_stack()))
                         return put_sparkle
 
                     # Bind the new put_sparkle function to the instance, making it a method.
@@ -254,13 +251,16 @@ class ttTonic(ttLiquid):
 
         if not force_reenter and to_state == self.state: return
 
-        if self.state >= 0:
-            self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_exit)
-        if to_state >= 0:
-            self.catalyst._execute_extra_sparkle(self, self._ttinternal_state_change_to, to_state)
-            self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_enter)
+        if self.life_cycle.isactive():
+            if self.state >= 0:
+                self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_exit)
+            if to_state >= 0:
+                self.catalyst._execute_extra_sparkle(self, self._ttinternal_state_change_to, to_state)
+                self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_enter)
+            else:
+                self.catalyst._execute_extra_sparkle(self, self._ttinternal_state_machine_stop)
         else:
-            self.catalyst._execute_extra_sparkle(self, self._ttinternal_state_machine_stop)
+            self.state = to_state
 
     def reenter_current_state(self):
         """
@@ -313,11 +313,14 @@ class ttTonic(ttLiquid):
         sparkle_method(self, *args, **kwargs)
         self.log(close_log=True)
 
-    def __exec_system_sparkle(self, sparkle_method, *args, **kwargs):
+    def __exec_sparkle_when_finishing(self, sparkle_method, *args, **kwargs):
         """
         sparkle execution in normal mode
         """
         if self.id < 0: return  # Tonic already unregistered (probably old sparkle in queue)
+
+        sp_stck = ttSparkleStack()
+        calling_tonic = sp_stck.get_tonic()
 
         interface_name = sparkle_method.__name__
 
@@ -325,7 +328,8 @@ class ttTonic(ttLiquid):
         or interface_name in [
             'ttse__on_finished', 'ttse__on_exit',
             'ttse__on_service_base_completed', '_ttinternal_state_machine_stop',
-        ]:
+        ]\
+        or calling_tonic in self.infusions:
             self.__exec_sparkle(sparkle_method, *args, **kwargs)
 
     def get_current_state_name(self):
@@ -348,112 +352,113 @@ class ttTonic(ttLiquid):
         self.to_state(state, force_reenter=force_reenter)
 
     # --- System Lifecycle Sparkles ---
-    def _ttss__on_start(self):
+    def _ttss__tonic_startup(self):
         """System-level sparkle for internal framework setup."""
-        pass
+        self.life_cycle=ttLC.SPARKLING
+
+    def _ttss__init_state(self, state):
+        self.to_state(state)
 
     def finish(self):
-        # Finish on tonic level, will first stop the tonic, and after that finish admin in the essence
-        if self.finishing: return
         self.ttsc__finish()
 
     def ttsc__finish(self):
-        if self.finishing: return
-        self.log(lifecycle={'phase': 'finishing'})
+        if not self.life_cycle.isactive(): return
+
         calling_tonic = ttSparkleStack().source_tonic
 
-        # check on valid tonic finish
-        if calling_tonic in [self.base, self]:
-            if hasattr(self, 'service_bases') and calling_tonic in self.service_bases:
-                self.service_bases.remove(calling_tonic)
+        if hasattr(self, 'servicing_bases'):
+            # service tonic
+            if calling_tonic in self.servicing_bases:
+                self.ttse__on_remove_service_base(calling_tonic)
+                self._ttss__remove_service_base(calling_tonic)
+                return
 
-            if self.base:
-                self.base._ttss__on_infusion_completed(self)
+        # start finishing the tonic
+        self.log(lifecycle={'phase': 'finishing'})
+        self.life_cycle = ttLC.FNS_MUST
+        self.ttse__on_start_finishing(calling_tonic)
 
-            # start finishing the tonic
-            self.finishing = True
-            self._execute_sparkle = self.__exec_system_sparkle # patch the _execute_sparkle function to finish mode
-            if self.state != -1: self.to_state(-1)  # stop state machine if active
-            self.ttse__on_finished()  # stop tonic (user level)
-            self._ttss__on_finished()  # cleanup tonic (system level)
+    def ttse__on_start_finishing(self, calling_tonic):
+        """
+        Overwrite to implement your own finish procedure. Always shutdown
+        with super().ttse__on_start_finish(calling_tonic or None).
+        When tonic is a service, all service bases are closed.
+        :param calling_tonic:
+        :return:
+        """
+        self._execute_sparkle = self.__exec_sparkle_when_finishing  # patch the _execute_sparkle function to finish mode
 
+        sp_stck = ttSparkleStack()
+        sp_stck.push(self, 'finish')
+        self._finish_infusions()
+        sp_stck.pop()
 
-        # check if service finish
-        elif hasattr(self, 'service_bases') and calling_tonic in self.service_bases:
-            self.service_bases.remove(calling_tonic)
-            # notify
-            try: getattr(self, 'ttse__on_service_base_completed')(calling_tonic.id, len(self.service_bases))
+        if hasattr(self, 'servicing_bases'):
+            for sb in self.servicing_bases:
+                sb._ttss__on_infusion_completed(self)
+
+    def ttse__on_remove_service_base(self, base):
+        """
+        Event to remove service base. Inherit to add your own admin removal.
+        Actual removing is done calling super()
+        :param base: The service base to remove
+        """
+        pass
+
+    def _ttss__remove_service_base(self, base):
+        """
+        system sparkle, removing service from base
+        :param base: The service base to remove
+        """
+        if base in self.servicing_bases:
+            self.servicing_bases.remove(base)
+            try: getattr(base, f'ttse__on_{self.name}_completed')()
             except AttributeError: pass
-            self._ttss__on_service_base_removed()
+            try: getattr(base, '_ttss__on_infusion_completed')(self)
+            except AttributeError: pass
 
-            try: getattr(calling_tonic, f'ttse__on_{self.name}_completed')()
-            except AttributeError: pass
-            try: getattr(calling_tonic, '_ttss__on_infusion_completed')(self.id)
-            except AttributeError: pass
+            # check if service has to finish
+            if base == self.base: self.finish()
+            no_real_clients = True
+            for sb in self.servicing_bases:
+                if hasattr(sb, '_tt_depending_services') and self.name in sb._tt_depending_services: continue
+                no_real_clients = False
+                break
+            if no_real_clients: self.finish()
+
+
+    def _ttss__on_infusion_completed(self, infusion):
+        super()._ttss__on_infusion_completed(infusion)
+
+
+    def _ttss__complete(self):
+        # stop tonic
+        if self.state != -1: self.to_state(-1)  # stop state machine if active
+        self.ttse__on_finished()  # stop tonic (user level)
+        self._ttss__on_completion()  # cleanup tonic (system level)
+        # last sparkle for this tonic, when executed the fizz is gone
+        self.catalyst._ttss__remove_tonic_from_catalyst(self.id)
+
+    def _ttss__on_completion(self):
+        if self.base:
+            self.base._ttss__on_infusion_completed(self)
+        self._completion()
+
 
     def _ttss__on_service_base_removed(self):
         """
         Smart service teardown: Checks if remaining service bases are
         actual clients, or internal 'workers/dependencies' of this service.
         """
-        if not hasattr(self, 'service_bases'): return
+        if not hasattr(self, 'servicing_bases'): return
 
         my_service_name = getattr(self.__class__, '_tt_is_service', self.name)
         no_real_clients = True
 
-        for base in self.service_bases:
+        for base in self.servicing_bases:
             if hasattr(base, '_tt_depending_services') and my_service_name in base._tt_depending_services: continue
             no_real_clients = False
             break
 
         if no_real_clients: self.finish()
-
-    def _ttss__on_finished(self):
-        """System-level sparkle for final cleanup."""
-        #notify and remove service bases left
-        try:
-            for sb in self.service_bases:
-                try: getattr(sb, f'ttse__on_{self.name}_completed')()
-                except AttributeError: pass
-                try: getattr(sb, '_ttss__on_infusion_completed')(self.id)
-                except AttributeError: pass
-            self.service_bases.clear()
-        except AttributeError: pass
-
-        # finish all infusions
-        sp_stck = ttSparkleStack()
-        sp_stck.push(self, 'finish')
-        for tonic in self.infusions.copy():
-            tonic.ttsc__finish()
-        sp_stck.pop()
-        self.infusions=[]
-
-        # # complete
-        # self.catalyst._ttss__remove_tonic_from_catalyst(self.id)
-        # self.ledger.unregister(self.id)
-        # self.id = -1  # finished
-
-        # finish the Tonic
-        # if not self.infusions:
-        #     self._ttss__on_completion()
-        # else:
-        #     sp_stck = ttSparkleStack()
-        #     sp_stck.push(self, 'finish')
-        #     for tonic in self.infusions.copy():
-        #         tonic.ttsc__finish()
-        #     sp_stck.pop()
-
-        self._ttss__on_completion()
-
-    def _ttss__on_infusion_completed(self, tonic):
-        if tonic in self.infusions:
-            self.infusions.remove(tonic)
-            # if self.finishing and not self.infusions:
-            #     self._ttss__on_completion()
-
-    def _ttss__on_completion(self):
-        self.log(lifecycle={'phase': 'finished'})
-        self.catalyst._ttss__remove_tonic_from_catalyst(self.id)
-        self.ledger.unregister(self.id)
-        self.id = -1  # finished
-

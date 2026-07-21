@@ -1,11 +1,11 @@
-from .. import ttTimerRepeat
+from ..ttTimer import ttTimerRepeat
 from ..ttLogger import ttLogService
 import time
 
 class ttScreenLogService(ttLogService):
 
     def __init__(self, name=None):
-        super().__init__(name)
+        super().__init__()
         self.log_records = []
         prj = self.ledger.formula.at('tasktonic/project')
         ts = prj['started@'].v
@@ -14,10 +14,12 @@ class ttScreenLogService(ttLogService):
 
         print(f"[{l_time_start}] TaskTonic log for {prj['name'].v}, started at {time.strftime('%H:%M:%S', lt)}")
         print(41 * '-=')
+
     def _tt_init_service_base(self, base, *args, **kwargs):
         self.log(close_log=True)
 
     def put_log(self, log):
+        # if self._log.get('íd', -1) == -1: return
         self.ttsc__add_log(log)
 
     def ttse__on_start(self):

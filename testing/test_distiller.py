@@ -36,8 +36,8 @@ def reset_ledger():
 # ==============================================================================
 
 class DUT(ttTonic):
-    def __init__(self, name=None, log_mode=None, catalyst=None):
-        super().__init__(name, log_mode, catalyst)
+    def __init__(self, catalyst=None, **kwargs):
+        super().__init__(catalyst=catalyst, **kwargs)
         self.tm = None
         self.cycle_count = 0  # Toegevoegd voor de stop_on_probe test
 
@@ -145,6 +145,10 @@ def test_advanced_distiller_contracts():
         }
     })
 
+    print(distiller.stat_print(trace1))
+    print(trace1['contract_details'])
+
+
     assert 'contract_met' in trace1['stop_condition']
     assert trace1['contract_details']['match_count'] == 2
     assert trace1['contract_details']['target_count'] == 2
@@ -176,8 +180,6 @@ def test_advanced_distiller_contracts():
     })
 
     assert 'contract_met' in trace2['stop_condition']
-
-    # Omdat Device_Fast een timer van 0.5 had, moet deze klaar zijn
     assert dev_fast.cycle_count == 1
     assert dev_fast.get_current_state_name() == 'finished_cycle'
 
@@ -200,4 +202,4 @@ def test_advanced_distiller_contracts():
     # Cleanup
     dev_fast.ttsc__dut_finish()
     dev_slow.ttsc__dut_finish()
-    distiller.finish_distiller()
+    distiller.teardown_test_environment()

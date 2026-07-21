@@ -27,7 +27,7 @@ class HelloWorld(ttTonic):
 class myApp(ttFormula):
     def creating_formula(self):
         return (
-            ('tasktonic/log/to', 'ip'),
+            ('tasktonic/log/to', 'screen'),
             ('tasktonic/log/default', ttLog.FULL),
         )
 
@@ -37,5 +37,7 @@ class myApp(ttFormula):
 
 if __name__ == '__main__':
     app = myApp()
+    print('DONE')
     print((app.ledger.sdump()))
+
 

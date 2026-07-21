@@ -5,8 +5,8 @@ from TaskTonic.ttTonicStore.ttNetworking import TcpDictSocketHandler
 class ttIpLogService(ttLogService):
     _tt_force_stealth_logging = False
 
-    def __init__(self, name=None):
-        super().__init__(name=name, log_mode=ttLog.QUIET)
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
         self.net = None
         self.counter = None
 
@@ -21,6 +21,7 @@ class ttIpLogService(ttLogService):
         }]
 
     def put_log(self, log):
+        # if self._log.get('íd', -1)==-1: return
         self.ttsc__add_log(log)
 
     def ttse__on_start(self):
