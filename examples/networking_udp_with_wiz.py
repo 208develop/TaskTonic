@@ -101,7 +101,7 @@ class WizTestFormula(ttFormula):
             ('tasktonic/project/name', 'WiZ UDP Test'),
             # ('tasktonic/log/to', 'screen'),
 
-            ('tasktonic/log/to', 'ip'),
+            ('tasktonic/log/to', 'screen'),
             ('tasktonic/log/to/target', 'localhost:1767'),
 
             ('tasktonic/log/default', ttLog.FULL),

@@ -10,7 +10,8 @@
         * **Catalyst (`ttCatalyst`):** Execution engine; pulls Sparkles from the queue sequentially.
         * **Formula (`ttFormula`):** Entry point; configures the app and initializes Tonics.
         * **State Machine:** Built-in transitions via `self.to_state('state_name')`.
-        * **Services:** Singletons defined by `_tt_is_service`.
+        * **Services:** Smart Singletons defined by `_tt_is_service`. They automatically perform application-level garbage collection and shut down when their last registered client finishes.
+        * **Distiller:** (`ttDistiller`): Analytical testing engine featuring advanced state-tracking, probe-monitoring via OR/AND logic contracts, and automated Markdown reporting.
         
         ## 2. Naming Conventions & Syntax Reference
         
@@ -20,7 +21,7 @@
         | `ttse__` | Event | Reactive trigger (e.g., timer, init) |
         | `tts__`  | Internal | Private logic for chunking tasks |
         | `_ttss__`| System | Lifecycle hooks |
-        | `p_s__n` | State-bound | `prefix_state__name` (e.g., `ttsc_idle__start`) |
+        | `<prefix_<state>__<name>` | State-bound | `prefix_state__name` (e.g., `ttsc_idle__start`) |
         | `ttqt__` | Specials | Use special sparkle when integrating a module (like PySide6)  |
         
         ## 3. Framework Best Practices (Must-Follow)
@@ -28,9 +29,9 @@
         | Category | Rule |
         | :--- | :--- |
         | **Concurrency** | NEVER block threads (`time.sleep`, heavy loops). Use `ttTimer` instead. |
-        | **Concurrency** | NO `asyncio`, `await`, or `threading.Lock`. TaskTonic is natively safe. |
+        | **Concurrency** | NO `asyncio`, `await`, or `threading.Lock` in user application code. TaskTonic is natively safe. |
         | **Concurrency** | If true multi-threading is required, spawn a dedicated ttCatalyst that runs in its own thread. Use this for blocking system calls or heavy CPU-bound tasks to keep the Main Catalyst responsive. |
-        | **Data** | Use `ttStore` and `Item` objects for reactive, shared state and data. |
+        | **Data** | Use `ttStore` and `Item` objects for reactive, shared state and data. Leverage `StoreLink` for alias trees and `*` or `**` for MQTT-style wildcard subscriptions.|
         | **State depending** | Use state machine transitions via `self.to_state('state_name')`, not all kinds of flags |
         | **State depending** | Don't se state machines when you don't need them, there not mandatory |
         | **Performance** | Chunk heavy CPU tasks into smaller Sparkles using iterators. |
@@ -86,6 +87,12 @@ TaskTonic/
                 ttTcpSockets.py
                 ttUdpSockets.py
                 ttHttpSockets.py
+            ttSyncStore/
+                _TaskTonic Distributed Store - Architecture and Implementation Plan.md
+                __init__.py
+                ttPathCompressor.py
+                ttSyncMaster.py
+                ttSyncSlave.py
     examples/
         main.py
         TrafficLigthSimulationByGemini.py
@@ -108,6 +115,11 @@ TaskTonic/
         networking_http_demo.py
         networking_tcp_shelly_dimmer_control.py
         pyside_hello_world.py
+        networking_tcp_server_multi_client.py
+        life_cycle_demo.py
+        demo_life_cycle.py
+        distiller_hello_world.py
+        sync_store_demo.py
     testing/
         test_core.py
         conftest.py
@@ -118,6 +130,7 @@ TaskTonic/
         test_ttNetworking_ttTcpSockets.py
         test_ttNetworking_ttUdpSockets.py
         test_ttNetworking_ttHttpSockets.py
+        test_ttSyncStore_ttPathCompressor.py
     docs/
         documentation.md
         index.md
@@ -125,6 +138,9 @@ TaskTonic/
         assets/
         _In the future (or not)/
             IP communication roadmap.md
+            finish sequence diagram.md
+            distiller_output_sample.md
+            Future distiller.md
         CoreConcepts/
             10 - TaskTonic  - The introduction.md
             60 - TaskTonic - Active data store.md
@@ -134,7 +150,8 @@ TaskTonic/
             30 - TaskTonic - Timers without waiting.md
             70 - TaskTonic - Understanding the ttCatalyst.md
             50 - Tasktonic - At your service.md
-        TheToolbox/
+            20 - TaskTonic - The Liquid Lifecycle.md
+        TheTonicStore/
             120 - TaskTonic - Networking and Sockets.md
             110 - TaskTonic - PySide UI the TaskTonic way.md
 ```
@@ -192,7 +209,7 @@ Or look at https://208develop.github.io/TaskTonic/
 name = "TaskTonic"
 version = "0.2.2"
 authors = [
-    { name = "Peter", email = "208develop@gmail.com" },
+    { name = "Peter", email = "develop@tasktonic.dev" },
 ]
 description = """ \
 TaskTonic is a Python framework designed to manage application complexity through a unique concurrency model.
@@ -209,9 +226,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/208develop/TaskTonic"
+Homepage = "https://tasktonic.dev"
 Issues = "https://github.com/208develop/TaskTonic/issues"
-Documentation = "https://github.com/208develop/TaskTonic/tree/master/_documents"
+Documentation = "https://tasktonic.dev"
 Changelog = "https://github.com/208develop/TaskTonic/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
@@ -271,6 +288,14 @@ and redesign of the `Store` for smart central data and state distribution.
 ### Fixed
 - When service where depending on each other locking on finish was possible. A dependency tracing mechanism will prevent this. 
 - Documentation cleanup
+
+## [0.2.3] - 2026-07-18
+### New
+- Networking module: TCP (multiclient server) / UDP / HTTP
+- Distiller Markdown generator for tonic documentation.
+
+### Fixed
+- The .finish() (ttsc__finish() procedure was not working correctly.
 ## `File: TaskTonic\__init__.py`
 ```python
 from .ttLedger import ttLedger
@@ -286,9 +311,11 @@ from .ttTimer import ttTimerSingleShot, ttTimerRepeat, ttTimerPausing
 
 ## `File: TaskTonic\ttLedger.py`
 ```python
+from .ttSparkleStack import ttSparkleStack
 from . import ttLiquid, ttTonic
 from .internals.RWLock import RWLock
 from .internals.Store import Store
+
 
 class ttLedger:
     """A thread-safe singleton class that serves as the central registry for all ttEssence instances.
@@ -301,7 +328,7 @@ class ttLedger:
     _instance = None
     _singleton_init_done = False
 
-    class TonicReservation(object):
+    class Reservation(object):
         def __init__(self, tid, name):
             self.id = tid
             self.name = name
@@ -315,13 +342,24 @@ class ttLedger:
         return cls._instance
 
     def __init__(self):
-        if self._singleton_init_done: return
+        if self._singleton_init_done:
+            return
+
         with self._lock.write_access():
-            if self._singleton_init_done: return
-            self.tonics = [] # direct acces to liquid instance by id
+            if self._singleton_init_done:
+                return
+
+            # O(1) Data structures for high performance ID tracking
+            self.tonics = {}
             self.tonic_by_name = {}
             self.tonic_by_service = {}
             self.formula = Store()
+
+            # ID Pool mechanics
+            self._next_id = 0
+            self._freed_ids = set()
+            self._needs_cleaning = False  # Flag to indicate that cleanup is needed, cleanup_queue is thread-local
+
             # init thread data, a data structure depending on active thread.
             self._singleton_init_done = True
 
@@ -336,105 +374,155 @@ class ttLedger:
         """
         self.formula.set(formula, val)
 
+    def _get_free_id(self):
+        """Returns the next available ID by either reusing a freed ID or incrementing the counter.
+        Caller must hold the write lock.
+        """
+        if self._freed_ids:
+            return self._freed_ids.pop()
+
+        tid = self._next_id
+        self._next_id += 1
+        return tid
+
     def make_reservation(self, service_name=None):
         with self._lock.write_access():
-            try:
-                tid = self.tonics.index(None)
-                self.tonics[tid] = self.TonicReservation(tid, None)
-            except ValueError:
-                tid = len(self.tonics)
-                self.tonics.append(self.TonicReservation(tid, None))
+            tid = self._get_free_id()
+            self.tonics[tid] = self.Reservation(tid, service_name)
 
             if service_name is not None:
-                self.tonic_by_name[service_name] = self.TonicReservation(tid, service_name)
+                self.tonic_by_name[service_name] = self.tonics[tid]
+
         return tid
 
     def check_reservation(self, reservation, raise_on_err=False):
         if isinstance(reservation, str):
             reservation = self.tonic_by_name.get(reservation, None)
-            if reservation is not None and isinstance(reservation, self.TonicReservation):
+            if reservation is not None and isinstance(reservation, self.Reservation):
                 return reservation.id
         elif isinstance(reservation, int) and reservation >= 0:
-            if 0 <= reservation < len(self.tonics) \
-            and isinstance(self.tonics[reservation], self.TonicReservation):
+            res_obj = self.tonics.get(reservation)
+            if isinstance(res_obj, self.Reservation):
                 return reservation
 
-        if raise_on_err: raise RuntimeError(f'ID "{reservation}" is not a reservation')
+        if raise_on_err:
+            raise RuntimeError(f'ID "{reservation}" is not a reservation')
+
         return None
 
-    def register(self, essence, reservation=None):
-        """Registers a ttEssence instance and assigns it a unique ID.
+    def register(self, liquid, reservation=None):
+        """Registers a ttLiquid instance and assigns it a unique ID.
 
-        :param essence: The ttEssence instance to be registered.
-        :type essence: ttEssence
+        :param liquid: The ttLiquid instance to be registered.
+        :type liquid: ttLiquid
 
-        :raises TypeError: If `essence` is not a ttEssence instance
-        :return: The unique integer ID assigned to the essence.
+        :raises TypeError: If `liquid` is not a ttLiquid instance
+        :return: The unique integer ID assigned to the liquid.
         :rtype: int
         """
         from TaskTonic.ttLiquid import ttLiquid
-        if not isinstance(essence, ttLiquid):
-            raise TypeError('essence must be of type ttEssence')
+        if not isinstance(liquid, ttLiquid):
+            raise TypeError('liquid must be of type ttLiquid')
 
-        if reservation is not None:
-            ess_id = self.check_reservation(reservation, raise_on_err=True)
-            self.tonics[ess_id] = essence
-            self.tonic_by_name[essence.name] = essence
+        with self._lock.write_access():
+            if reservation is not None:
+                ess_id = self.check_reservation(reservation, raise_on_err=True)
+            else:
+                ess_id = self._get_free_id()
 
-        else: # no reservation, find or create space in list
-            with self._lock.write_access():
-                try:
-                    ess_id = self.tonics.index(None)
-                    self.tonics[ess_id] = essence
-                    self.tonic_by_name[essence.name] = essence
-                except ValueError:
-                    ess_id = len(self.tonics)
-                    self.tonics.append(essence)
-                    self.tonic_by_name[essence.name] = essence
+            self.tonics[ess_id] = liquid
+            self.tonic_by_name[liquid.name] = liquid
+
         return ess_id
 
     def unregister(self, liquid):
-        """Unregisters a ttEssence instance from the ledger.
+        """Unregisters a ttLiquid instance from the ledger and queues it for cleanup.
 
-        (Note: This method is not yet implemented).
-
-        :param liquid: The ttEssence instance to unregister.
-        :type liquid: ttEssence
+        :param liquid: The ttLiquid instance to unregister.
+        :type liquid: ttLiquid
         """
         from TaskTonic import ttLiquid
-        if isinstance(liquid, (ttLiquid, self.TonicReservation)):
+        if isinstance(liquid, (ttLiquid, self.Reservation)):
             pass
         elif isinstance(liquid, int):
-
-            if liquid == -1 or liquid >= len(self.tonics) or self.tonics[liquid] is None:
+            # Check bounds via dictionary get instead of length
+            liquid_obj = self.tonics.get(liquid)
+            if liquid == -1 or liquid_obj is None:
                 raise RuntimeError(f"Id '{liquid}' not found to unregister")
-            liquid = self.tonics[liquid]
+            liquid = liquid_obj
         elif isinstance(liquid, str):
             liquid = self.tonic_by_name[liquid]
         else:
             raise TypeError('essence must be of type ttEssence or int or str')
 
         with self._lock.write_access():
-            self.tonics[liquid.id] = None
+            stale_obj = self.tonics.pop(liquid.id, None)
+
+            if stale_obj is not None:
+                self._needs_cleaning = True
+                ttSparkleStack().ledger_cleanup_queue.append(stale_obj)
+                self._freed_ids.add(liquid.id)
+
             self.tonic_by_name.pop(liquid.name, None)
             liquid.id = -1
 
-    def get_id_by_name(self, name):
-        """Retrieves the ID of an essence by its registered name.
+    def cleanup_pending(self):
+        """ Checks if cleaning is needed. """
+        return bool(self._needs_cleaning)
 
-        :param name: The name of the essence to find.
+    def do_cleanup(self):
+        """Processes a single queued object for deferred cleanup to prevent blocking the execution loop.
+        Compacts ID space simultaneously. Designed to be called during system idle time.
+        """
+        item_to_clean = None
+
+        with self._lock.write_access():
+            # 1. Grab exactly one item from the queue (FIFO)
+            cleanup_queue = ttSparkleStack().ledger_cleanup_queue
+            if cleanup_queue:
+                item_to_clean = cleanup_queue.pop(0)
+
+            # 2. Compact the ID space
+            if not self.tonics:
+                self._next_id = 0
+                self._freed_ids.clear()
+            else:
+                max_active_id = max(self.tonics.keys())
+                new_next_id = max_active_id + 1
+
+                if self._next_id > new_next_id:
+                    self._next_id = new_next_id
+                    self._freed_ids = {
+                        tid for tid in self._freed_ids
+                        if tid < new_next_id
+                    }
+
+        # 3. Execute the potentially slow clean_up method completely outside the lock
+        if item_to_clean is not None:
+            if hasattr(item_to_clean, '_clean_up'):
+                item_to_clean._clean_up()
+        else:
+            self._needs_cleaning = False
+
+
+    def get_id_by_name(self, name):
+        """Retrieves the ID of an liquid by its registered name.
+
+        :param name: The name of the liquid to find.
         :type name: str
-        :return: The integer ID of the essence, or -1 if not found.
+        :return: The integer ID of the liquid, or -1 if not found.
         :rtype: int
         """
         with self._lock.read_access():
             ess = self.tonic_by_name.get(name, None)
-            return ess.id if ess is not None else -1
+            if ess is not None:
+                return ess.id
+            return -1
 
     def get_tonic_by_name(self, name):
         """Retrieves a ttEssence instance by its registered name.
 
-        :param name: The name of the essence to retrieve.
+        :param name: The name of the liquid to retrieve.
         :type name: str
         :return: The ttEssence instance, or None if not found.
         :rtype: ttEssence or None
@@ -442,20 +530,18 @@ class ttLedger:
         with self._lock.read_access():
             return self.tonic_by_name.get(name, None)
 
-
     def get_tonic_by_id(self, id):
         """Retrieves a ttEssence instance by its unique ID.
 
         :param id: The unique integer ID of the essence.
         :type id: int
-        :return: The ttEssence instance, or None if the ID is out of bounds.
+        :return: The ttEssence instance, or None if not found.
         :rtype: ttEssence or None
         """
         with self._lock.read_access():
-            if 0 <= id < len(self.tonics): return self.tonics[id]
-            return None
+            return self.tonics.get(id, None)
 
-    def get_service_essence(self, service):
+    def get_service_by_name(self, service):
         """Retrieves a ttEssence instance by its service name.
 
         :param service: The name of the service of the essence to retrieve.
@@ -464,31 +550,50 @@ class ttLedger:
         :rtype: ttEssence or None
         """
         with self._lock.read_access():
-            return self.tonic_by_name.get(service, None)
+            srv = self.tonic_by_name.get(service, None)
+            if srv and hasattr(srv, 'service_bases'):
+                return srv
+            return None
 
     def sdump(self):
         def sdumptonic(t, b, indent):
-            s = f'\n{indent}{"F! " if t.finishing else ""} {t.id:02d}[{t.name}] <{t.__class__.__name__}>'
-            if hasattr(t, 'tonics_sparkling'): s+=f' cat:{t.tonics_sparkling} '
-            if t.finishing: s+=' FINISHING '
+            s = f'\n{indent}{t.id:02d}[{t.name}] <{t.__class__.__name__}>'
+
+            if hasattr(t, 'tonics_sparkling'):
+                s += f' catalyzing:{t.tonics_sparkling} '
+
+            if t.life_cycle.isfinishing():
+                s += ' FINISHING '
+
             if hasattr(t, 'service_bases'):
-                if t.base != b: return s+' SERVICE COPY'
-                for sb in t.service_bases:
-                    s+=f'\n{indent}  sb: {sb.id:02d}[{sb.name}]'
+                if t.base != b:
+                    return s + ' SERVICE COPY'
+                for sb in t.servicing_bases:
+                    s += f'\n{indent}  sb: {sb.id:02d}[{sb.name}]'
+
             for i in t.infusions:
-                s += sdumptonic(i, t, ' | '+indent)
+                if i.life_cycle.iscompleted():
+                    s += f'\n | {indent}{i.id:02d}[{i.name}] <COMPLETED>'
+                else:
+                    s += sdumptonic(i, t, ' | ' + indent)
             return s
 
         from .ttTonic import ttTonic
+        from .ttLiquid import ttLiquid, ttFinishedLiquid
         s = 'Ledger dump'
-        for t in self.tonics:
-            if isinstance(t, ttTonic):
+
+        # Changed from iterating list to iterating dict values
+        for t in self.tonics.values():
+            if isinstance(t, ttLiquid):
                 if t.base is None:
                     s += sdumptonic(t, None, ' - ')
-            elif isinstance(t, self.TonicReservation):
-                s += f'\n - {t.id:20d}[{t.name}] <RESERVATION>'
+            elif isinstance(t, ttFinishedLiquid):
+                s += f'\n - {t.id:02d}[{t.name}] <COMPLETED>'
+            elif isinstance(t, self.Reservation):
+                s += f'\n - <RESERVATION> {t.id:02d}[{t.name}]'
 
-        return s+'\n'
+        return s + '\n'
+
 ```
 
 ## `File: TaskTonic\ttTonic.py`
@@ -496,7 +601,7 @@ class ttLedger:
 from sys import prefix
 
 from .ttSparkleStack import ttSparkleStack
-from .ttLiquid import ttLiquid
+from .ttLiquid import ttLiquid, ttLC
 import re, threading, copy
 
 
@@ -526,13 +631,6 @@ class ttTonic(ttLiquid):
         self._sparkle_init()
 
     def _tt_post_init_action(self):
-        # Prevent _tt_post_init_action  to runs twice
-        # (e.g., due to the complex initialization order in ttPysideWidget
-        # involving metaclasses and multiple inheritance).
-        if getattr(self, '_post_init_done', False):
-            return
-        self._post_init_done = True
-        # -----------------------
         # bind to catalyst
         if not hasattr(self, 'catalyst_queue'):
             self.catalyst = \
@@ -546,10 +644,12 @@ class ttTonic(ttLiquid):
         super()._tt_post_init_action()
 
         # After initialization is completed, queue the synchronous startup sparkles.
-        if hasattr(self, '_ttss__on_start'):
-            self._ttss__on_start()
-        if hasattr(self, 'ttse__on_start'):
-            self.ttse__on_start()
+        self._ttss__tonic_startup()
+        self.ttse__on_start()
+        if self.state > -1:
+            self._ttss__init_state(self.state)
+            self.state = -1
+
 
         if hasattr(self, '_auto_bind'):
             for auto_bind in self._auto_bind:
@@ -665,7 +765,8 @@ class ttTonic(ttLiquid):
                                 args = tuple((arg if callable(arg) else copy.deepcopy(arg)) for arg in args)
                                 kwargs = {key: (value if callable(value) else copy.deepcopy(value))
                                           for key, value in kwargs.items()}
-                            self.catalyst_queue.put((self, create_executer(), args, kwargs, sp_stck.get_stack()))
+                            sp_stack = ttSparkleStack()
+                            self.catalyst_queue.put((self, create_executer(), args, kwargs, sp_stack.get_stack()))
                         return put_state_sparkle
 
                     # Bind the new put_state_sparkle function to the instance, making it a method.
@@ -702,7 +803,8 @@ class ttTonic(ttLiquid):
                                 args = tuple((arg if callable(arg) else copy.deepcopy(arg)) for arg in args)
                                 kwargs = {key: (value if callable(value) else copy.deepcopy(value))
                                           for key, value in kwargs.items()}
-                            self.catalyst_queue.put((self, _method, args, kwargs, sp_stck.get_stack()))
+                            sp_stack = ttSparkleStack()
+                            self.catalyst_queue.put((self, _method, args, kwargs, sp_stack.get_stack()))
                         return put_sparkle
 
                     # Bind the new put_sparkle function to the instance, making it a method.
@@ -749,13 +851,16 @@ class ttTonic(ttLiquid):
 
         if not force_reenter and to_state == self.state: return
 
-        if self.state >= 0:
-            self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_exit)
-        if to_state >= 0:
-            self.catalyst._execute_extra_sparkle(self, self._ttinternal_state_change_to, to_state)
-            self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_enter)
+        if self.life_cycle.isactive():
+            if self.state >= 0:
+                self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_exit)
+            if to_state >= 0:
+                self.catalyst._execute_extra_sparkle(self, self._ttinternal_state_change_to, to_state)
+                self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_enter)
+            else:
+                self.catalyst._execute_extra_sparkle(self, self._ttinternal_state_machine_stop)
         else:
-            self.catalyst._execute_extra_sparkle(self, self._ttinternal_state_machine_stop)
+            self.state = to_state
 
     def reenter_current_state(self):
         """
@@ -808,11 +913,14 @@ class ttTonic(ttLiquid):
         sparkle_method(self, *args, **kwargs)
         self.log(close_log=True)
 
-    def __exec_system_sparkle(self, sparkle_method, *args, **kwargs):
+    def __exec_sparkle_when_finishing(self, sparkle_method, *args, **kwargs):
         """
         sparkle execution in normal mode
         """
         if self.id < 0: return  # Tonic already unregistered (probably old sparkle in queue)
+
+        sp_stck = ttSparkleStack()
+        calling_tonic = sp_stck.get_tonic()
 
         interface_name = sparkle_method.__name__
 
@@ -820,7 +928,8 @@ class ttTonic(ttLiquid):
         or interface_name in [
             'ttse__on_finished', 'ttse__on_exit',
             'ttse__on_service_base_completed', '_ttinternal_state_machine_stop',
-        ]:
+        ]\
+        or calling_tonic in self.infusions:
             self.__exec_sparkle(sparkle_method, *args, **kwargs)
 
     def get_current_state_name(self):
@@ -843,115 +952,116 @@ class ttTonic(ttLiquid):
         self.to_state(state, force_reenter=force_reenter)
 
     # --- System Lifecycle Sparkles ---
-    def _ttss__on_start(self):
+    def _ttss__tonic_startup(self):
         """System-level sparkle for internal framework setup."""
-        pass
+        self.life_cycle=ttLC.SPARKLING
+
+    def _ttss__init_state(self, state):
+        self.to_state(state)
 
     def finish(self):
-        # Finish on tonic level, will first stop the tonic, and after that finish admin in the essence
-        if self.finishing: return
         self.ttsc__finish()
 
     def ttsc__finish(self):
-        if self.finishing: return
-        self.log(lifecycle={'phase': 'finishing'})
+        if not self.life_cycle.isactive(): return
+
         calling_tonic = ttSparkleStack().source_tonic
 
-        # check on valid tonic finish
-        if calling_tonic in [self.base, self]:
-            if hasattr(self, 'service_bases') and calling_tonic in self.service_bases:
-                self.service_bases.remove(calling_tonic)
+        if hasattr(self, 'servicing_bases'):
+            # service tonic
+            if calling_tonic in self.servicing_bases:
+                self.ttse__on_remove_service_base(calling_tonic)
+                self._ttss__remove_service_base(calling_tonic)
+                return
 
-            if self.base:
-                self.base._ttss__on_infusion_completed(self)
+        # start finishing the tonic
+        self.log(lifecycle={'phase': 'finishing'})
+        self.life_cycle = ttLC.FNS_MUST
+        self.ttse__on_start_finishing(calling_tonic)
 
-            # start finishing the tonic
-            self.finishing = True
-            self._execute_sparkle = self.__exec_system_sparkle # patch the _execute_sparkle function to finish mode
-            if self.state != -1: self.to_state(-1)  # stop state machine if active
-            self.ttse__on_finished()  # stop tonic (user level)
-            self._ttss__on_finished()  # cleanup tonic (system level)
+    def ttse__on_start_finishing(self, calling_tonic):
+        """
+        Overwrite to implement your own finish procedure. Always shutdown
+        with super().ttse__on_start_finish(calling_tonic or None).
+        When tonic is a service, all service bases are closed.
+        :param calling_tonic:
+        :return:
+        """
+        self._execute_sparkle = self.__exec_sparkle_when_finishing  # patch the _execute_sparkle function to finish mode
 
+        sp_stck = ttSparkleStack()
+        sp_stck.push(self, 'finish')
+        self._finish_infusions()
+        sp_stck.pop()
 
-        # check if service finish
-        elif hasattr(self, 'service_bases') and calling_tonic in self.service_bases:
-            self.service_bases.remove(calling_tonic)
-            # notify
-            try: getattr(self, 'ttse__on_service_base_completed')(calling_tonic.id, len(self.service_bases))
+        if hasattr(self, 'servicing_bases'):
+            for sb in self.servicing_bases:
+                sb._ttss__on_infusion_completed(self)
+
+    def ttse__on_remove_service_base(self, base):
+        """
+        Event to remove service base. Inherit to add your own admin removal.
+        Actual removing is done calling super()
+        :param base: The service base to remove
+        """
+        pass
+
+    def _ttss__remove_service_base(self, base):
+        """
+        system sparkle, removing service from base
+        :param base: The service base to remove
+        """
+        if base in self.servicing_bases:
+            self.servicing_bases.remove(base)
+            try: getattr(base, f'ttse__on_{self.name}_completed')()
             except AttributeError: pass
-            self._ttss__on_service_base_removed()
+            try: getattr(base, '_ttss__on_infusion_completed')(self)
+            except AttributeError: pass
 
-            try: getattr(calling_tonic, f'ttse__on_{self.name}_completed')()
-            except AttributeError: pass
-            try: getattr(calling_tonic, '_ttss__on_infusion_completed')(self.id)
-            except AttributeError: pass
+            # check if service has to finish
+            if base == self.base: self.finish()
+            no_real_clients = True
+            for sb in self.servicing_bases:
+                if hasattr(sb, '_tt_depending_services') and self.name in sb._tt_depending_services: continue
+                no_real_clients = False
+                break
+            if no_real_clients: self.finish()
+
+
+    def _ttss__on_infusion_completed(self, infusion):
+        super()._ttss__on_infusion_completed(infusion)
+
+
+    def _ttss__complete(self):
+        # stop tonic
+        if self.state != -1: self.to_state(-1)  # stop state machine if active
+        self.ttse__on_finished()  # stop tonic (user level)
+        self._ttss__on_completion()  # cleanup tonic (system level)
+        # last sparkle for this tonic, when executed the fizz is gone
+        self.catalyst._ttss__remove_tonic_from_catalyst(self.id)
+
+    def _ttss__on_completion(self):
+        if self.base:
+            self.base._ttss__on_infusion_completed(self)
+        self._completion()
+
 
     def _ttss__on_service_base_removed(self):
         """
         Smart service teardown: Checks if remaining service bases are
         actual clients, or internal 'workers/dependencies' of this service.
         """
-        if not hasattr(self, 'service_bases'): return
+        if not hasattr(self, 'servicing_bases'): return
 
         my_service_name = getattr(self.__class__, '_tt_is_service', self.name)
         no_real_clients = True
 
-        for base in self.service_bases:
+        for base in self.servicing_bases:
             if hasattr(base, '_tt_depending_services') and my_service_name in base._tt_depending_services: continue
             no_real_clients = False
             break
 
         if no_real_clients: self.finish()
-
-    def _ttss__on_finished(self):
-        """System-level sparkle for final cleanup."""
-        #notify and remove service bases left
-        try:
-            for sb in self.service_bases:
-                try: getattr(sb, f'ttse__on_{self.name}_completed')()
-                except AttributeError: pass
-                try: getattr(sb, '_ttss__on_infusion_completed')(self.id)
-                except AttributeError: pass
-            self.service_bases.clear()
-        except AttributeError: pass
-
-        # finish all infusions
-        sp_stck = ttSparkleStack()
-        sp_stck.push(self, 'finish')
-        for tonic in self.infusions.copy():
-            tonic.ttsc__finish()
-        sp_stck.pop()
-        self.infusions=[]
-
-        # # complete
-        # self.catalyst._ttss__remove_tonic_from_catalyst(self.id)
-        # self.ledger.unregister(self.id)
-        # self.id = -1  # finished
-
-        # finish the Tonic
-        # if not self.infusions:
-        #     self._ttss__on_completion()
-        # else:
-        #     sp_stck = ttSparkleStack()
-        #     sp_stck.push(self, 'finish')
-        #     for tonic in self.infusions.copy():
-        #         tonic.ttsc__finish()
-        #     sp_stck.pop()
-
-        self._ttss__on_completion()
-
-    def _ttss__on_infusion_completed(self, tonic):
-        if tonic in self.infusions:
-            self.infusions.remove(tonic)
-            # if self.finishing and not self.infusions:
-            #     self._ttss__on_completion()
-
-    def _ttss__on_completion(self):
-        self.log(lifecycle={'phase': 'finished'})
-        self.catalyst._ttss__remove_tonic_from_catalyst(self.id)
-        self.ledger.unregister(self.id)
-        self.id = -1  # finished
-
 
 ```
 
@@ -975,6 +1085,7 @@ class ttCatalyst(ttTonic):
     (the 'catalyst_queue') and controls the lifecycle of other Tonics. It pulls
     'sparkles' from the queue and executes them for the correct tonics
     """
+    _tt_force_log_mode = 'quiet'
 
     def __init__(self, name=None, log_mode=None, dont_start_yet=False):
         """
@@ -1035,25 +1146,41 @@ class ttCatalyst(ttTonic):
         self.sparkling = True
 
         # The loop continues as long as the Catalyst is in a sparkling state.
+
         while self.sparkling:
             reference = time.time()
             next_timer_expire = 0.0
+
             while next_timer_expire == 0.0:
-                next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60
+                next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60.0
+
+            # Shorten the timeout if garbage collection is pending
+            if self.ledger.cleanup_pending():
+                next_timer_expire = min(next_timer_expire, 0.001)
+
             try:
-                instance, sparkle, args, kwargs, sp_stck.source = self.catalyst_queue.get(timeout=next_timer_expire)
+                # Block until a sparkle arrives or the timer/cleanup timeout expires
+                queue_item = self.catalyst_queue.get(timeout=next_timer_expire)
+                instance, sparkle, args, kwargs, sp_stck.source = queue_item
+
                 sp_name = sparkle.__name__
                 sp_stck.push(instance, sp_name)
                 instance._execute_sparkle(sparkle, *args, **kwargs)
                 sp_stck.pop()
 
                 sp_stck.source = (instance, sp_name)
+
                 while self.extra_sparkles:
                     instance, sparkle, args, kwargs = self.extra_sparkles.pop(0)
                     sp_stck.push(instance, sparkle.__name__)
                     instance._execute_sparkle(sparkle, *args, **kwargs)
                     sp_stck.pop()
-            except queue.Empty: pass
+
+            except queue.Empty:
+                # Timeout reached: queue is empty. Perform cleanup if it was requested.
+                if self.ledger.cleanup_pending():
+                    self.ledger.do_cleanup()
+
 
     def _execute_extra_sparkle(self, instance, sparkle, *args, **kwargs):
         if hasattr(sparkle, '__func__'): sparkle = sparkle.__func__ # make an unbound method (without self)
@@ -1081,6 +1208,8 @@ class ttCatalyst(ttTonic):
         """
         if tonic_id in self.tonics_sparkling:
             self.tonics_sparkling.remove(tonic_id)
+
+        # print(f"Tonic {tonic_id} has been removed from Catalyst. (left {self.tonics_sparkling})")
         # self.log(f"Tonic {tonic_id} has been removed from Catalyst. (left {self.tonics_sparkling})")
 
         # If there are no more active tonics, or active tonics used by catalyst, the catalyst's job is done.
@@ -1094,9 +1223,9 @@ class ttCatalyst(ttTonic):
         self.finish()
 
     def _ttss__on_completion(self):
-        super()._ttss__on_completion()
-        # Setting this flag to False will terminate the sparkle loop.
+        print(f'Catalyst[{self.name}] completed')
         self.sparkling = False
+        super()._ttss__on_completion()
 
 ```
 
@@ -1105,8 +1234,8 @@ class ttCatalyst(ttTonic):
 from .ttSparkleStack import ttSparkleStack
 from .ttLedger import ttLedger
 from .ttCatalyst import ttCatalyst
-
 import time
+
 
 class ttFormula():
     def __init__(self):
@@ -1172,26 +1301,28 @@ class ttFormula():
             raise RuntimeError(f'Main catalyst {main_catalyst} in formula is not a ttCatalyst instance')
 
         # 5/ TONICS, startup the system by creating the starting tonics ---------------------------------------------
-        sp_stck.push(self.ledger.get_tonic_by_name('tt_main_catalyst'), '__formula__')
+        # sp_stck.push(self.ledger.get_tonic_by_name('tt_main_catalyst'), '__formula__')
+        sp_stck.push(None, '__formula__')
         self.creating_starting_tonics()
         sp_stck.pop()
+
 
         # 6/ STARTUP, start created catalysts and them start main catalyst ------------------------------------------
         if not self.ledger.formula.get('tasktonic/testing/dont_start_catalysts', False):
 
             self.ledger.update_formula('tasktonic/project/status', 'start_catalysts')
-            for essence in self.ledger.tonics[1:].copy(): # must be copied, because threads get started and ledger can be changed
-                if isinstance(essence, ttCatalyst):
-                    essence.start_sparkling()
+            for liquid in [l for tid, l in self.ledger.tonics.items() if tid > 0]: # must be copied, because threads get started and ledger can be changed
+                if isinstance(liquid, ttCatalyst):
+                    liquid.start_sparkling()
 
             self.ledger.update_formula('tasktonic/project/status', 'main_running')
             main_catalyst.start_sparkling()
             self.ledger.update_formula('tasktonic/project/status', 'main_finished')
 
             # notify unfinished catalysts in ledger records
-            for essence in self.ledger.tonics[1:].copy():
-                if hasattr(essence, '_ttss__main_catalyst_finished'):
-                    essence._ttss__main_catalyst_finished()
+            for liquid in [l for tid, l in self.ledger.tonics.items() if tid > 0]:
+                if hasattr(liquid, '_ttss__main_catalyst_finished'):
+                    liquid._ttss__main_catalyst_finished()
 
 
 
@@ -1209,311 +1340,492 @@ class ttFormula():
 
 ## `File: TaskTonic\ttLiquid.py`
 ```python
+import enum
 import time
+import functools
 from .ttSparkleStack import ttSparkleStack
+
+class ttLC(enum.IntEnum):
+    _init = 0
+    NEW = 1
+    CREATE = 2
+    _end_init = 99
+    _active = 100
+    STATIC = 101
+    SPARKLING = 102
+    _end_active = 199
+    _finish = 200
+    FNS_CHECK = 201
+    FNS_MUST = 202
+    FNS_FINISHING = 203
+    FNS_WAIT_FOR_DEPENDING = 204
+    _end_finish = 299
+    _completed = 300
+    COMPLETED = 301
+    DETACHED = 302
+
+
+    def isinit(self):
+        return ttLC._init <= self <= ttLC._end_init
+
+    def isactive(self):
+        return ttLC._active <= self <= ttLC._end_active
+
+    def isfinishing(self):
+        return ttLC._finish <= self <= ttLC._end_finish
+
+    def iscompleted(self):
+        return self >= ttLC._completed
+
+    def iseol(self):
+        return self >= ttLC._finish
 
 
 class __ttLiquidMeta(type):
     """
-    Metaclass for the ttTonic (via TTLiquid)
-
-    This metaclass intercepts the creation of all ttEssence subclasses
-    to provide two key functionalities:
-
-    1.  Post-Initialization Hook: It calls an `_init_post_action` method
-        on the instance *after* its `__init__` has successfully completed.
-    2.  Service (Singleton) Management: It checks for a `service` kwarg
-        or a `_tt_is_service` class attribute. If found, it ensures
-        that only one instance of that service (identified by its name)
-        is ever created. It guarantees that `__init__` and `_init_post_action`
-        run only once for the service, but calls `_init_service` on *every* access.
-        *BE AWARE*: when creating a new instance of the service in the context of another service,
-        the service wil be finished (for everyone) when that context is deleted. It's better to create
-        a new instance of the service from your formula.
+    Minimal metaclass to wrap __init__ BEFORE PySide/Shiboken locks the class definition.
+    This guarantees compatibility with C++ bindings while enabling TaskTonic routing.
     """
 
     def __new__(mcs, name, bases, attrs):
-        """
-        Intercept class creation to inject the bootstrap logic BEFORE the user's __init__.
-        """
-        original_init = getattr(super().__new__(mcs, name, bases, attrs), '__init__', None)
+        original_init = attrs.get('__init__')
 
-        def wrapped_init(self, *args, **kwargs):
-            self._bootstrap(*args, **kwargs)
-            if original_init:
-                original_init(self, *args, **kwargs)
+        if original_init:
+            @functools.wraps(original_init)
+            def wrapped_init(self, *args, **kwargs):
+                self._tt_route_init(original_init, *args, **kwargs)
 
-        wrapped_init.__wrapped__ = original_init
-        attrs['__init__'] = wrapped_init
+            # Explicitly set __wrapped__ to guarantee PySide/Shiboken compatibility
+            wrapped_init.__wrapped__ = original_init
+            attrs['__init__'] = wrapped_init
 
         return super().__new__(mcs, name, bases, attrs)
 
 
-    def __call__(cls, *args, **kwargs):
-        """
-        Creating the ttEssence.
-        - get ledger
-        - get base tonic to add to
-        - check if this is a service (singleton)
-        - create tonic if not service or if first instance of service
-        - start
-        """
-        if not issubclass(cls, ttLiquid):
-            raise TypeError(f'Class {cls.__name__} is not a ttLiquid')
-
-        tonic = None
-
-        # GET LEDGER
-        from .ttLedger import ttLedger
-        ledger = ttLedger()
-
-        # GET BASE
-        sp_stck = ttSparkleStack()
-        base = sp_stck.get_tonic()
-
-        # CHECK ON SERVICE ESSENCE (singleton) and GET SERVICE IF ALREADY CREATED
-        service_name = getattr(cls, '_tt_is_service', None)
-        is_service = service_name is not None
-
-        if is_service:
-            if len(args) >= 1 and isinstance(args[0], str):
-                name = args[0]
-                args = args[1:]
-            else:
-                name = kwargs.get('name', None)
-            if name: Warning(f'Name {name} is ignored and changed to service name {service_name}')
-            kwargs['name'] = service_name
-            tonic = ledger.get_tonic_by_name(service_name) # get existing service or None
-            if isinstance(tonic, ledger.TonicReservation): tonic = None
-
-        # CREATE AND INIT TONIC
-        if tonic is None:
-            tonic = super().__call__(*args, **kwargs)
-            if hasattr(tonic, '_tt_sparkle_init'): tonic._tt_sparkle_init()
-            tonic._tt_post_init_action()
-        else: # existing service
-            if base: base._tt_add_infusion(tonic)
-            sp_stck.push(tonic, '__init__')
-
-        # HANDLE SERVICE ADMIN
-        if is_service and base is not None:
-            try:
-                if base not in tonic.service_bases:
-                    tonic.service_bases.append(base)
-            except AttributeError:
-                tonic.service_bases = [base]
-            tonic._tt_init_service_base(base, *args, **kwargs)
-
-        sp_stck.pop()
-
-        return tonic
 
 class ttLiquid(metaclass=__ttLiquidMeta):
-    """A base class for all active components within the TaskTonic framework.
+    """
+    A base class for all active components within the TaskTonic framework.
 
     Each 'Liquid' represents a distinct, addressable entity with its own
     lifecycle, context (parent), and subjects (children). It automatically
     registers itself with the central ttLedger upon creation to receive a unique ID.
     """
 
-    def _bootstrap(self, *args, **kwargs):
-        """
-        Setup logic that must run once per instance.
-        Safe to call from __new__ OR __init__ (if __new__ was skipped).
-        necessary to solve possible metaclass mix issues
-        """
-        if hasattr(self, 'id'): return
+# -- LIFECYCLE CREATION -------------------------------------------------------------------------------
 
-        # GET LEDGER
+    def __new__(cls, *args, **kwargs):
+        """
+        Intercepts creation to handle singleton (service) logic.
+        """
+        from .ttLedger import ttLedger
+        ledger = ttLedger()
+
+        service_name = getattr(cls, '_tt_is_service', None)
+        forced_name = getattr(cls, '_tt_force_name', None)
+        is_service = service_name is not None and service_name
+
+        if isinstance(forced_name, str):
+            if isinstance(service_name, str):
+                raise RuntimeError(f'Conflict: _tt_force_name {forced_name} given when _tt_is_service = {service_name}')
+            name = forced_name
+        else:
+            name = kwargs.get('name', None)
+
+        if is_service:
+            if isinstance(service_name, str):
+                if name:
+                    raise RuntimeError(f'Conflict: name {name} given when _tt_is_service = {service_name}')
+                name = service_name
+            elif isinstance(service_name, bool):
+                if name is None:
+                    raise RuntimeError('Name must contain service name when _tt_is_service == True')
+            else:
+                raise RuntimeError(f'Invalid _tt_is_service value: {service_name}')
+
+            liquid = ledger.get_tonic_by_name(name)
+            if isinstance(liquid, ttLiquid): return liquid
+
+        # new liquid
+        liquid = super().__new__(cls)
+        liquid.id = None
+        liquid.name = name
+        return liquid
+
+    def _tt_route_init(self, original_init, *args, **kwargs):
+        """
+        Acts as the pre-init router using an explicit state machine.
+
+        Understanding the Python Call Stack & MRO Interruption:
+        Due to Python's synchronous execution and Method Resolution Order (MRO),
+        an 'original_init' is paused (not finished) the moment it calls
+        'super().__init__()'. This results in nested, recursive entries into
+        this router for every parent class in the chain.
+
+        To prevent external C++ bindings (like PySide) from accidentally
+        re-triggering an already paused or completed init during this complex
+        nested chain, we track all unique executions in the '_tt_executed_inits' set.
+
+        States:
+        NEW (uninitialized)
+        CREATE (bootstrap and __init__ chain running)
+        STATIC (the static liquid is ready for use)
+        """
+        sp_stck = ttSparkleStack()
+
+        if not hasattr(self, 'life_cycle'):
+            self.life_cycle = ttLC.NEW
+
+        if self.life_cycle == ttLC.NEW:
+            self.life_cycle = ttLC.CREATE
+            self._bootstrap(sp_stck, *args, **kwargs)
+
+            # start __init__ chain
+            sp_stck.push(self, '__init__')
+            self.log(lifecycle={
+                'phase': 'creation',
+                'id': self.id,
+                'name': self.name,
+                'base': self.base.id if self.base else -1,
+                'type': self.__class__.__name__,
+            })
+
+            # for checking super().__init__ chain at parameter changes
+            self._init_kwargs_check = {
+                'name': kwargs.get('name', None),
+                'log_mode': kwargs.get('log_mode', None)
+            }
+
+            # Prevent double execution of any init in the chain
+            self._tt_executed_inits = {original_init}
+            original_init(self, *args, **kwargs)
+
+            # Clean up immediately after the chain resolves
+            del self._tt_executed_inits
+            del self._init_kwargs_check
+
+            self._tt_post_init_action()
+            sp_stck.pop()
+            self.log(close_log=True)
+
+            self.life_cycle = ttLC.STATIC
+            self._tt_handle_existing_service(sp_stck, *args, **kwargs)
+            return
+
+        elif self.life_cycle.isinit():
+            # Safeguard: if this specific init was already executed in this chain, skip it
+            if original_init in getattr(self, '_tt_executed_inits', set()): return
+            self._tt_executed_inits.add(original_init)
+
+            for key in self._init_kwargs_check.keys():
+                if key in kwargs and self._init_kwargs_check[key] != kwargs[key]:
+                    raise RuntimeError(
+                        f"Conflict: Cannot dynamically alter {key} to '{kwargs[key]}' via super(). "
+                        f"Use _tt_force_{key}' or pass '{key}' during instantiation."
+                    )
+
+            original_init(self, *args, **kwargs)
+            return
+
+        elif self.life_cycle.isactive():
+            self._tt_handle_existing_service(sp_stck, *args, **kwargs)
+            return
+
+    def _tt_handle_existing_service(self, sp_stck, *args, **kwargs):
+        """
+        Handles the logic when an existing singleton is requested again.
+        """
+        if not hasattr(self, 'servicing_bases'): return
+
+        base = sp_stck.get_tonic()
+        if base is not None:
+            base._tt_add_infusion(self)
+
+            if base not in self.servicing_bases:
+                self.servicing_bases.append(base)
+
+            sp_stck.push(self, '__init_sb__')
+            self.log(lifecycle={
+                'phase': 'service_added',
+                'id': self.id,
+                'name': self.name,
+                'base': self.base.id if self.base else -1,
+                'type': self.__class__.__name__,
+            })
+
+            self._tt_init_service_base(base, *args, **kwargs)
+            sp_stck.pop()
+            self.log(close_log=True)
+
+    def _bootstrap(self, sp_stck, *args, **kwargs):
+        """
+        Setup logic creating all TaskTonic environment parameters.
+        """
         from .ttLedger import ttLedger
         ledger = ttLedger()
         cls = self.__class__
 
-        # GET BASE
-        sp_stck = ttSparkleStack()
         calling_liquid = sp_stck.get_tonic()
-        base = None if (getattr(cls, '_tt_base_liquid', False) or getattr(cls, '_tt_is_service', None) is not None)\
-               else calling_liquid
 
-        # CREATE TONIC and INIT ESSENTIALS
+        is_base_liquid = getattr(cls, '_tt_base_liquid', False)
+        is_service = getattr(cls, '_tt_is_service', None) is not None
+
+
+        # Check if __new__ was bypassed (e.g., due to C++ metaclass mixing like PySide6)
+        if not hasattr(self, 'id'):
+            if is_service:
+                raise RuntimeError('Probable metaclass problem: services not allowed when metaclass mixing')
+            # Fallback initialization for bypassed __new__
+            self.id = None
+            self.name = kwargs.get('name', None)
+
+        # check on double bootstrap execution
+        if self.id is not None: return
+
+        # NOTE: self.id=None and self.name=name//None are set in __new__ !
+
+
+        base = None if is_base_liquid or is_service else calling_liquid
+
         self.ledger = ledger
-        self.id = None
-        given_name = kwargs.get('name', args[0] if len(args) >= 1 and isinstance(args[0], str) else None)
-        if given_name: self.id = ledger.check_reservation(given_name)
-        if self.id is None: self.id = ledger.make_reservation()
-        self.name = given_name if given_name else  f'{self.id:02d}.{cls.__name__}'
+
+        if self.name: self.id = ledger.check_reservation(self.name) # check if reservation for this name
+        if self.id is None: self.id = ledger.make_reservation() # make reservation if no name and no resevation
+        if self.name is None: self.name = f'{self.id:02d}.{cls.__name__}' # make name if no name
+
         self.base = base
+        if is_service: self.servicing_bases = []
+
         self.infusions = []
-        self.finishing = False
+
         ledger.register(self, reservation=self.id)
+
         if base: base._tt_add_infusion(self)
         elif calling_liquid: calling_liquid._tt_add_infusion(self)
 
-        # SERVICE DEPENDENCY TRACING
         inherited_deps = getattr(calling_liquid, '_tt_depending_services', set())
-        is_service = getattr(cls, '_tt_is_service', None)
-
         if inherited_deps or is_service:
             self._tt_depending_services = inherited_deps.copy()
-            if is_service: self._tt_depending_services.add(is_service)
+            if is_service:
+                self._tt_depending_services.add(self.name)
 
-        # handle liquid init as sparkle on stack. popped in meta
-        sp_stck.push(self, '__init__')
+        # init sparkles if tonic
+        if hasattr(self, '_tt_sparkle_init'): self._tt_sparkle_init()
 
-
-    def __init__(self, *args, name=None, log_mode=None, **kwargs):
-        """
-        Initializes a new ttLiquid instance. (after meta and new initialized the TaskTonic basics)
-
-        :param name: An optional name for this essence. If not provided, a name
-                     will be generated based on its ID and class name.
-        :type name: str, optional
-        :param log_mode: The initial logging mode for this essence.
-        :type log_mode: ttLog, str, or int, optional
-        :param kwargs: Catches any additional keyword arguments, allowing
-                       subclasses to accept their own parameters
-                       (e.g., `srv_api_key`) without breaking this
-                       base class `__init__`.
-        """
-        if getattr(self, '_tt_liquid_init_done', False): return
-        self._tt_liquid_init_done = True
-        # first, enable logging
+        # setup logger
         log_formula = self.ledger.formula.at('tasktonic/log')
         self._logger = None
         self._log_mode = None
         self._log = None
         log_to = log_formula.get('to', 'off')
 
-        # Set logger service and log_mode
         from .ttLogger import ttLogService, ttLog
+
         if getattr(self, '_tt_force_stealth_logging', False) or log_to == 'off':
-            # Essence is forcing stealth mode or no log_to set, so also no logservice needed
             self.set_log_mode(ttLog.STEALTH)
         else:
+            log_mode = getattr(self, '_tt_force_log_mode', kwargs.get('log_mode', None))
             if log_mode is None:
-                log_mode = \
-                    self.base._log_mode if (self.base and self.base._log_mode) \
-                    else log_formula.get('default', ttLog.STEALTH) if self.ledger.formula \
-                    else ttLog.STEALTH
-
-            if log_mode != ttLog.STEALTH:
-                self._logger = ttLogService() # default log service is empty template, the running service is used
+                if self.base and self.base._log_mode:
+                    log_mode = self.base._log_mode
+                elif self.ledger.formula:
+                    log_mode = log_formula.get('default', ttLog.STEALTH)
+                else:
+                    log_mode = ttLog.STEALTH
 
             self.set_log_mode(log_mode)
 
-        self.log(lifecycle={
-            'phase': 'creation',
-            'id': self.id,
-            'name': self.name,
-            'base': self.base.id if self.base else -1,
-            'type': self.__class__.__name__,
-        })
+            if log_mode != ttLog.STEALTH:
+                self._logger = ttLogService()
+
+    def __init__(self, *args, name=None, log_mode=None, **kwargs):
+        """
+        Initializes a new ttLiquid instance.
+        """
+        pass
 
     def __str__(self):
-        return f'<ID[{self.id:02d}]B[{self.base.id if self.base else -1:02d}] {self.__class__.__name__} {self.name}>'
+        if self.life_cycle.iseol():
+            return f'<ID[{self.id:02d}]EOL {self.__class__.__name__} {self.name}>'
+        base_id = self.base.id if self.base else -1
+        return f'<ID[{self.id:02d}]B[{base_id:02d}] {self.__class__.__name__} {self.name}>'
 
     def __repr__(self):
         return self.__str__()
 
-    def __deepcopy__(self, memodict={}):
+    def __deepcopy__(self, memodict=None):
+        if memodict is None:
+            memodict = {}
         return self
 
     def _tt_post_init_action(self):
         """
-        A post-initialization hook called by the metaclass.
-
-        This method is guaranteed to run *after* __init__ has completed.
-        It is used to init your process (ie. start statemachine) if everything
-        is ready.
+        A post-initialization hook called by the router.
         """
-        self.log(close_log=True)
+        pass
 
-    def _tt_init_service_base(self, *args, **kwargs):
+    def _tt_init_service_base(self, base, *args, **kwargs):
         """
-        A hook called by the metaclass *every time* a service is accessed.
-
-        Subclasses can override this method to capture context-specific
-        parameters (from kwargs) each time they are requested.
-
-        Note: For al services the base is already automatically added to the service_bases list
-
-        This method is intentionally a pass-through in the base class.
+        A hook called by the router *every time* a service is accessed.
         """
         pass
 
     def _tt_add_infusion(self, infusion):
-        if infusion in self.infusions: return
+        if infusion in self.infusions:
+            return
         self.infusions.append(infusion)
+
+    # -- LIFECYCLE FINISH ------------------------------------------------------------------------------
+    '''
+    Lifecycle finsh routines.
+    Note Liquid is a static object, so finish() is static.
+    However at some points sparkle names are used, static on a Liquid, Sparkling at a Tonic
+    '''
 
     def finish(self):
         """
-        Static finish in one cycle.
-         Be aware to use this only within the same thread as the base thread
-         and no service cleaning up is done. Also finishing infusions is kept simple,
-         no waiting and check on finishing of the infusions.
+        Finishes Liquid.
+
+        ( Static finish in one cycle )
         """
-        if self.finishing or self.id==-1: return
+        if not self.life_cycle.isactive(): return
+
+        self.life_cycle = ttLC.FNS_CHECK
+        self._finish_infusions()
+
+    def _finish_infusions(self):
+        if self.infusions:
+            for infusion in self.infusions.copy():
+                infusion.finish()
+            self.life_cycle = ttLC.FNS_WAIT_FOR_DEPENDING
+        else:
+            self.life_cycle = ttLC.FNS_FINISHING
+            self._ttss__complete()
+
+    def _ttss__on_infusion_completed(self, infusion):
+        if infusion in self.infusions:
+            self.infusions.remove(infusion)
+
+        if not self.infusions:
+            if self.life_cycle.isfinishing():
+                self.life_cycle = ttLC.FNS_FINISHING
+                self._ttss__complete()
+            else: #finish the liquid if al infusions stopped
+                self.finish()
+
+    def _ttss__complete(self):
         if self.base:
-            if self in self.base.infusions:
-                self.base.infusions.remove(self)
+            sp_stck = ttSparkleStack()
+            sp_stck.push(self, 'expired')
+            self.base._ttss__on_infusion_completed(self)
+            sp_stck.pop()
 
-            if hasattr(self.base, '_ttss__on_infusion_completed'):
-                self.base._ttss__on_infusion_completed(self)
-            else:
-                if self in self.base.infusions:
-                    self.base.infusions.remove(self)
+        self._completion()
 
+    def _completion(self):
 
-        for liquid in self.infusions.copy():
-            liquid.ttsc__finish()
 
         self.log(lifecycle={'phase': 'finished'})
         self.ledger.unregister(self.id)
-        self.id = -1  # finished
+        self.life_cycle = ttLC.COMPLETED
+        self.id=-1
 
-    def ttsc__finish(self): self.finish() # make compatible with tonic calls
+        # Neutralize methods dynamically using MRO, strictly limited to the TaskTonic hierarchy
+        methods_to_neutralize = set()
+        safe_methods = {'_clean_up', '_noop_warning'}
 
-    # create logger functions for ttLog to overwrite
+        # for cls in self.__class__.__mro__:
+        #     # Only process classes that inherit from ttLiquid (skips PySide6/Qt and object)
+        #     if not issubclass(cls, ttLiquid): continue
+        #
+        #     for attr_name, attr_value in cls.__dict__.items():
+        #         # Target only regular methods (skip Python's internal __dunder__ methods)
+        #         if callable(attr_value) and not attr_name.startswith('__') and attr_name not in safe_methods:
+        #             methods_to_neutralize.add(attr_name)
+
+        if hasattr(self, '_sparkles'):
+            methods_to_neutralize = set(self._sparkles)
+
+        # Neutralize all discovered TaskTonic methods on the instance level
+        for method_name in methods_to_neutralize:
+            setattr(self, method_name, self._noop_warning(method_name))
+
+    def _noop_warning(self, method_name):
+        """Factory method to create a localized no-op that retains warning capabilities."""
+
+        def noop_warning(*args, **kwargs):
+            from .ttSparkleStack import ttSparkleStack
+            sp_stck = ttSparkleStack()
+            calling = sp_stck.get_tonic()
+
+            if calling and calling.life_cycle < ttLC._completed:
+                msg = f"WARNING: {method_name} called on finished liquid {self.name}."
+
+                if hasattr(calling, 'log'):
+                    calling.log(msg)
+
+                if hasattr(calling, 'ttse__on_system_error'):
+                    calling.ttse__on_system_error(msg)
+
+                print(f'NOOP: {msg}')
+
+            return None
+
+        return noop_warning
+
+    def _clean_up(self):
+        """ Called from the ledger cleanup"""
+        # Clear Liquid, and replace with fallback checker ttFinishedLiquid
+        self.life_cycle = ttLC.DETACHED
+        self.id = -1
+
+        # Create a static list of keys to remove to prevent dictionary iteration errors
+        # Keep critical state parameters intact
+        keys_to_remove = [
+            k for k in self.__dict__.keys()
+            if not callable(self.__dict__[k]) and k not in ('life_cycle', 'id', 'name')
+        ]
+        # Purge the memory safely
+        for key in keys_to_remove:
+            self.__dict__.pop(key, None)
+
+    # fallback for tonic finish
+    def ttsc__finish(self):
+        self.finish()
+
+
+    # -- LOGGING ----------------------------------------------------------------------------------------------
+
     def log(self, line=None, flags=None, lifecycle=None,
             lane_color=None, marker=None, probe=None, close_log=False):
         """
         Adds a text line and/or (system) flags to the current log entry.
-
-        A log entry is created on the first call and sent/closed when
-        `close_log` is true. This method is a placeholder and will be
-        dynamically replaced by `set_log_mode` to point to the correct
-        log handler (e.g., `_log_full`, `_log_stealth`).
-
-        Note:
-        possible log colors: white, green, blue, orange, pink, purple, cyan or yellow
-
-        :param line: The string message to log (add ##<log color> for coloring log line).
-        :param flags: A dictionary of flags to add to the log entry.
-        :param lifecycle: A dictionary of framework lifecycle data.
-        :param close_log: When true, send the log entry and clear it.
-        :param lane_color: Set color of log lane (id) to a log color
-        :param marker: Add marker to log (for display and filtering) (add ##<log color> for coloring marker).
-        :param probe: Add parameter dict to log to display in the probe list.
-
         """
         pass
 
     def _log_full(self, line=None, flags=None, lifecycle=None,
-                     lane_color=None, marker=None, probe=None, close_log=False):
+                  lane_color=None, marker=None, probe=None, close_log=False):
         """Internal log handler for the FULL log mode."""
-        # if self.id == -1: pass # todo:??
+        if self._log is None:
+            self._log = {'id': self.id, 'start@': time.time(), 'log': []}
 
-        if self._log is None: self._log = {'id': self.id, 'start@': time.time(), 'log': []}
+        if flags:
+            self._log.update(flags)
 
-        if flags: self._log.update(flags)
-        if lifecycle: self._log.setdefault('lifecycle', {}).update(lifecycle)
+        if lifecycle:
+            self._log.setdefault('lifecycle', {}).update(lifecycle)
+
         if lane_color or marker or probe:
             meta = self._log.setdefault('meta', {})
-            if lane_color: meta['lane_color'] = lane_color
-            if marker:     meta.setdefault('marker', []).append(marker)
-            if probe:      meta.setdefault('probe', {}).update(probe)
+            if lane_color:
+                meta['lane_color'] = lane_color
+            if marker:
+                meta.setdefault('marker', []).append(marker)
+            if probe:
+                meta.setdefault('probe', {}).update(probe)
 
-        if line: self._log['log'].append(line)
+        if line:
+            self._log['log'].append(line)
 
         if close_log:
             self._log['duration'] = time.time() - self._log['start@']
@@ -1523,17 +1835,27 @@ class ttLiquid(metaclass=__ttLiquidMeta):
     def _log_quiet(self, line=None, flags=None, lifecycle=None,
                    lane_color=None, marker=None, probe=None, close_log=False):
         """Internal log handler for the QUIET log mode."""
-        if self._log is None: self._log = {'id': self.id, 'start@': time.time(), 'log': []}
+        if self._log is None:
+            self._log = {'id': self.id, 'start@': time.time(), 'log': []}
 
-        if lifecycle: self._log.setdefault('lifecycle', {}).update(lifecycle)
-        if flags: self._log.update(flags)
+        if lifecycle:
+            self._log.setdefault('lifecycle', {}).update(lifecycle)
+
+        if flags:
+            self._log.update(flags)
+
         if lane_color or marker or probe:
             meta = self._log.setdefault('meta', {})
-            if lane_color: meta['lane_color'] = lane_color
-            if marker:     meta.setdefault('marker', []).append(marker)
-            if probe:      meta.setdefault('probe', {}).update(probe)
+            if lane_color:
+                meta['lane_color'] = lane_color
+            if marker:
+                meta.setdefault('marker', []).append(marker)
+            if probe:
+                meta.setdefault('probe', {}).update(probe)
 
-        if line: self._log['log'].append(line)
+        if line:
+            self._log['log'].append(line)
+
         if close_log:
             if self._log['log'] or 'lifecycle' in self._log or 'meta' in self._log:
                 self._log_push(self._log)
@@ -1543,8 +1865,10 @@ class ttLiquid(metaclass=__ttLiquidMeta):
                  lane_color=None, marker=None, probe=None, close_log=False):
         """Internal log handler for the OFF log mode (lifecycle only)."""
         if lifecycle:
-            if self._log is None: self._log = {'id': self.id, 'start@': time.time()}
+            if self._log is None:
+                self._log = {'id': self.id, 'start@': time.time()}
             self._log.setdefault('lifecycle', {}).update(lifecycle)
+
         if close_log and self._log:
             self._log_push(self._log)
             self._log = None
@@ -1556,37 +1880,132 @@ class ttLiquid(metaclass=__ttLiquidMeta):
 
     def set_log_mode(self, log_mode):
         """
-        Sets the logging function for this essence instance.
-
-        This method "patches" `self.log` to point directly to the
-        correct internal log handler (e.g., `_log_full`, `_log_stealth`)
-        based on the selected mode for maximum performance.
-
-        Args:
-            log_mode (ttLog or str or int): The desired log mode.
+        Sets the logging function for this Liquid instance.
         """
         from .ttLogger import ttLog
         log_implementations = [self._log_stealth, self._log_off, self._log_quiet, self._log_full]
         log_mode = ttLog.from_any(log_mode)
         self._log_mode = log_mode
+
         try:
             self.log = log_implementations[log_mode]
         except IndexError:
             raise NotImplementedError(f"Log mode '{log_mode.name}' is not implemented in ttLiquid.set_log_mode.")
 
-
     def _log_push(self, log):
         """
         Internal helper to push the completed log dictionary to the logger.
-        Includes a safeguard against a non-existent logger.
-
-        Args:
-            log (dict): The log entry to push.
         """
-        # Safeguard: Do nothing if no logger is attached
         if self._logger:
             self._logger.put_log(log)
 
+# ----------------------------------------------------------------------------------------------------------
+"""
+    ttFinishedLiquid
+    ================
+    Acts as an 'immutable shell' for liquid objects that have completed their 
+    lifecycle. This class is designed to prevent dangling references and 
+    memory leaks within the TaskTonic framework.
+
+    Behavior:
+    - Memory Management: Once the liquid is finished, the original object should 
+      clear its internal data (big_data). This shell ensures that any residual 
+      references are neutralized.
+    - Fail-Fast: Any attempt to modify attributes results in an AttributeError.
+    - Safe-Access: Intercepts calls to methods defined in the 'sparkles' list. 
+      Instead of executing, it triggers a warning/error in the calling tonic 
+      via its logging or error handlers and returns a no-op.
+    - Idempotency: Always returns -1 for 'id', regardless of internal status.
+
+    Usage:
+    Replace the active object with an instance of this class as soon as the 
+    lifecycle status is 'finished' to block unauthorized access to stale data.
+    
+"""
+
+
+class ttFinishedLiquid:
+    """
+    Acts as an 'immutable shell' for liquid objects that have completed their
+    lifecycle. Handles both pure Python objects and C++ (PySide6) objects gracefully.
+    """
+
+    @staticmethod
+    def replacing(liquid):
+        if liquid.__dict__.get('lock_finished_liquid', False):
+            return
+
+        if hasattr(liquid, '_log'):
+            liquid.log(close_log=True)
+
+        # secure critical parameters if present
+        name = getattr(liquid, 'name', None)
+        sparkles = getattr(liquid, 'sparkles', [])
+
+        # add sparkles/methods whitelist
+        sparkles.extend([
+            'ttsc__finish',
+            'finish',
+            'log',
+            '_execute_sparkle'
+        ])
+
+        # clear object
+        liquid.__dict__.clear()
+
+        # replace object (with fallback for C++/PySide6)
+        try:
+            liquid.__class__ = ttFinishedLiquid
+        except TypeError:
+            # Bind the class methods directly to this specific instance
+            liquid.is_locked = ttFinishedLiquid.is_locked.__get__(liquid)
+            liquid.__getattr__ = ttFinishedLiquid.__getattr__.__get__(liquid)
+            liquid.__setattr__ = ttFinishedLiquid.__setattr__.__get__(liquid)
+            liquid._noop = ttFinishedLiquid._noop.__get__(liquid)
+
+        # restore critical parameters
+        liquid.__dict__['id'] = -1
+        liquid.__dict__['life_cycle'] = ttLC.DETACHED
+        liquid.__dict__['name'] = name if name else '<finished: name not set>'
+        liquid.__dict__['sparkles'] = sparkles
+
+        # lock initialization
+        liquid.__dict__['lock_finished_liquid'] = True
+
+    def is_locked(self):
+        return self.lock_finished_liquid if hasattr(self, 'lock_finished_liquid') else False
+
+    def __getattr__(self, attr):
+        if self.is_locked():
+            # Check the sparkles whitelist
+            if attr in self.sparkles:
+                from .ttSparkleStack import ttSparkleStack
+                sp_stck = ttSparkleStack()
+                calling = sp_stck.get_tonic()
+
+                if calling and calling.life_cycle < ttLC._completed:
+                    if hasattr(calling, 'log'):
+                        calling.log(f"WARNING: {attr} called in finished liquid {self.name}.")
+
+                    if hasattr(calling, 'ttse__on_system_error'):
+                        calling.ttse__on_system_error(f"WARNING: {attr} called in finished liquid {self.name}.")
+
+                    print(f'NOOP: {attr}')
+
+                return self._noop
+
+            raise AttributeError(f"{attr} is not available in a finished liquid {self.name}.")
+        else:
+            return super().__getattribute__(attr)
+
+    def __setattr__(self, name, value):
+        if self.is_locked():
+            raise AttributeError(f"Setting {name} is not available in a finished liquid {self.name}.")
+        else:
+            return super().__setattr__(name, value)
+
+    def _noop(self, *args, **kwargs):
+        pass
 ```
 
 ## `File: TaskTonic\ttTimer.py`
@@ -1605,9 +2024,9 @@ class ttTimer(ttLiquid):
     """
     TIMER_PATTERN = re.compile(r"(tm|tmr|timer)_|_(tm|tmr|timer)")
 
-    def __init__(self, name=None, sparkle_back=None):
+    def __init__(self, sparkle_back=None, **kwargs):
         from TaskTonic.ttLogger import ttLog
-        super().__init__(name=name, log_mode=ttLog.QUIET)
+        super().__init__(**kwargs)
         if self.__class__ is ttTimer:
             raise RuntimeError('ttTimer is a base class and not meant to be instantiated')
         self.expire = -1  # -1 -> timer not running
@@ -1681,6 +2100,10 @@ class ttTimer(ttLiquid):
         if reference >= self.expire:
             sp_stck = ttSparkleStack()
             info = {'id': self.id, 'name': self.name}
+
+            # Update the source explicitly for this timer execution
+            sp_stck.source = (self, 'expired', self.id)
+
             sp_stck.push(self, 'expired')
             self.sparkle_back(info)
             sp_stck.pop()
@@ -1693,7 +2116,7 @@ class ttTimer(ttLiquid):
         raise Exception('Timer callback_and_reload() must be overridden with proper implementation')
 
     def finish(self):
-        if self.finishing or self.id == -1:
+        if self.life_cycle.isfinishing() or self.id == -1:
             return
 
         self.stop()
@@ -1757,31 +2180,6 @@ from .ttCatalyst import ttCatalyst
 from .ttLiquid import ttLiquid
 import enum
 
-# empty log class, base for all loggers in ttLoggers map
-# A logservice allways gets te service name log_service
-
-class ttLogOff(ttLiquid):
-    _tt_is_service = 'tt_log_service'
-    _tt_force_stealth_logging = True
-
-    def put_log(self, log):
-        pass
-
-class ttLogService(ttCatalyst):
-    _tt_is_service = 'tt_log_service'
-    _tt_base_essence = True
-    _tt_force_stealth_logging = True
-
-    def __init__(self, name=None, log_mode=None, dont_start_yet=False):
-        super().__init__(name, ttLog.OFF, dont_start_yet)
-
-
-    def _ttss__main_catalyst_finished(self):
-        if set(self.service_bases).issubset(self.infusions):
-            self.finish()
-
-    def put_log(self, log):
-        pass
 
 class ttLog(enum.IntEnum):
     """
@@ -1828,6 +2226,33 @@ class ttLog(enum.IntEnum):
                 raise ValueError(f"'{value}' is not a valid value for {cls.__name__}")
 
         raise TypeError(f"Cannot convert type '{type(value).__name__}' to {cls.__name__}")
+
+#-----------------------------------------------------------------------------------------------------
+
+# empty log class, base for all loggers in ttLoggers map
+# A logservice allways gets te service name log_service
+class ttLogOff(ttLiquid):
+    _tt_is_service = 'tt_log_service'
+    _tt_base_liquid = True
+    _tt_force_stealth_logging = True
+
+    def put_log(self, log):
+        pass
+
+class ttLogService(ttCatalyst):
+    _tt_is_service = 'tt_log_service'
+    _tt_base_essence = True
+    _tt_force_log_mode = ttLog.STEALTH
+
+    def __init__(self, dont_start_yet=False):
+        super().__init__(dont_start_yet=dont_start_yet)
+
+    # def _ttss__main_catalyst_finished(self):
+    #     if set(self.servicing_bases).issubset(self.infusions):
+    #         self.finish()
+
+    def put_log(self, log):
+        pass
 
 ```
 
@@ -1888,20 +2313,44 @@ class ttSparkleStack:
             instance.catalyst = None
             instance.stack = [(None, "", -1)]
             instance._source = (None, "", -1)
+            instance.ledger_cleanup_queue = []
             _sparkle_context.set(instance)
             return instance
 
-    def push(self, essence, sparkle):
+    def push(self, liquid, sparkle):
         """
         Pushes a new execution frame onto the stack.
 
         note: also push id for when the tonic finished before requesting the data
 
         Args:
-            essence: The object instance context.
+            liquid: The object instance context.
             sparkle (str): The name of the action/method being invoked.
         """
-        self.stack.append((essence, sparkle, essence.id))
+        # Check for the thread-specific flag dynamically set by the Formula or Distiller
+        if getattr(self, 'trace_sync_calls', False):
+            if sparkle in ['__init__', '__init_sb__']:
+                self._inject_to_distiller(liquid, sparkle)
+
+        self.stack.append((liquid, sparkle, liquid.id if liquid else -1))
+
+    def _inject_to_distiller(self, instance, sparkle_name):
+        # If the catalyst is ready, inject directly
+        if hasattr(self, 'catalyst') and hasattr(self.catalyst, 'inject_sync_trace'):
+            self.catalyst.inject_sync_trace(
+                instance,
+                sparkle_name,
+                self.get_stack()
+            )
+        # If no catalyst is present yet, use the early buffer
+        elif hasattr(self, 'early_sync_traces'):
+            self.early_sync_traces.append((
+                instance,
+                sparkle_name,
+                self.get_stack()
+            ))
+
+
 
     def pop(self):
         """Removes the top execution frame from the stack."""
@@ -1914,11 +2363,12 @@ class ttSparkleStack:
         return self.stack[pos][0]
 
     def get_tonic_name(self, pos=-1):
-        essence = self.stack[pos][0]
-        return essence.name if essence else ""
+        tonic = self.stack[pos][0]
+        return tonic.name if tonic else ""
 
     def get_sparkle_name(self, pos=-1):
         return self.stack[pos][1]
+
 
     @property
     def source(self):
@@ -3189,14 +3639,14 @@ from .ttIpLogger import ttIpLogService
 
 ## `File: TaskTonic\ttLoggers\ttScreenLogger.py`
 ```python
-from .. import ttTimerRepeat
+from ..ttTimer import ttTimerRepeat
 from ..ttLogger import ttLogService
 import time
 
 class ttScreenLogService(ttLogService):
 
     def __init__(self, name=None):
-        super().__init__(name)
+        super().__init__()
         self.log_records = []
         prj = self.ledger.formula.at('tasktonic/project')
         ts = prj['started@'].v
@@ -3205,10 +3655,12 @@ class ttScreenLogService(ttLogService):
 
         print(f"[{l_time_start}] TaskTonic log for {prj['name'].v}, started at {time.strftime('%H:%M:%S', lt)}")
         print(41 * '-=')
+
     def _tt_init_service_base(self, base, *args, **kwargs):
         self.log(close_log=True)
 
     def put_log(self, log):
+        # if self._log.get('íd', -1) == -1: return
         self.ttsc__add_log(log)
 
     def ttse__on_start(self):
@@ -3280,8 +3732,8 @@ from TaskTonic.ttTonicStore.ttNetworking import TcpDictSocketHandler
 class ttIpLogService(ttLogService):
     _tt_force_stealth_logging = False
 
-    def __init__(self, name=None):
-        super().__init__(name=name, log_mode=ttLog.QUIET)
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
         self.net = None
         self.counter = None
 
@@ -3296,6 +3748,7 @@ class ttIpLogService(ttLogService):
         }]
 
     def put_log(self, log):
+        # if self._log.get('íd', -1)==-1: return
         self.ttsc__add_log(log)
 
     def ttse__on_start(self):
@@ -3349,8 +3802,34 @@ class ttIpLogService(ttLogService):
 
 ## `File: TaskTonic\ttTonicStore\ttDistiller.py`
 ```python
-from TaskTonic import ttLiquid, ttCatalyst, ttLog, ttSparkleStack
+from TaskTonic import ttLiquid, ttCatalyst, ttFormula, ttLog, ttSparkleStack
 import queue, threading, time, copy
+
+
+class ttDistillerFormula(ttFormula):
+    def __init__(self, *args, **kwargs):
+        sp_stck = ttSparkleStack()
+
+        # Enable tracing strictly for this specific thread's stack
+        sp_stck.trace_sync_calls = True
+
+        # Prepare a buffer for traces occurring before the catalyst is born
+        sp_stck.early_sync_traces = []
+
+        super().__init__(*args, **kwargs)
+
+    def creating_main_catalyst(self):
+        # 2. Instantiate the Distiller instead of the regular Catalyst
+        distiller = ttDistiller(name='tt_main_catalyst')
+
+        # 3. Setup initial status dict so very early sync traces have a place to land
+        distiller.active_status = {
+            'status': 'starting',
+            'start@': time.time(),
+            'sparkle_trace': [],
+        }
+        # Flush the early buffered traces into the newly created Distiller
+        return distiller
 
 
 class ttDistiller(ttCatalyst):
@@ -3360,18 +3839,17 @@ class ttDistiller(ttCatalyst):
        is designed for high-speed, real-time production, the Distiller is its analytical counterpart,
        designed for controlled observation and debugging.
     """
+    _tt_force_log_mode = ttLog.STEALTH
 
-    def __init__(self, name='tt_main_catalyst'):
-        super().__init__(name=name, log_mode=ttLog.OFF)
+    def __init__(self, name='tt_main_catalyst', **kwargs):
+        super().__init__(name=name, **kwargs)
 
     def start_sparkling(self):
-        # print('Distiller is setup and ready for testing')
         sp_stck = ttSparkleStack()
         sp_stck.catalyst = self
 
         self.thread_id = threading.get_ident()
         sp_stck.catalyst = self
-
         self.sparkling = True
 
     def sparkle(self,
@@ -3398,11 +3876,21 @@ class ttDistiller(ttCatalyst):
             ccheck('till_sparkle_in', [], till_sparkle_in, force_list=True)
             ccheck('probes', [], force_list=True)
 
+            # Always start a fresh status for every sparkle run
             status = {
                 'status': 'running',
                 'start@': time.time(),
                 'sparkle_trace': [],
             }
+
+            # Ingest early buffered sync traces (e.g., from formula initialization) if they exist
+            if hasattr(self, 'early_sync_traces') and self.early_sync_traces:
+                status['sparkle_trace'].extend(self.early_sync_traces)
+                self.early_sync_traces = []
+
+            # Temporarily bind for synchronous injections occurring *during* this loop
+            self.active_status = status
+
             ending_at = time.time() + contract['timeout']
 
             while self.sparkling and not status.get('stop_condition', False):
@@ -3410,27 +3898,32 @@ class ttDistiller(ttCatalyst):
                 next_timer_expire = 0.0
                 while next_timer_expire == 0.0:
                     next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60.0
+
                 if reference + next_timer_expire > ending_at:
                     next_timer_expire = ending_at - reference
                     if next_timer_expire < 0.0:
                         next_timer_expire = 0.0
+
                 try:
                     item = self.catalyst_queue.get(timeout=next_timer_expire)
                     instance, sparkle, args, kwargs, sp_stck.source = item
 
                     self.execute_with_testlog(instance, sparkle, args, kwargs, status, contract)
 
+                    # Update the source in the sparkle stack so extra_sparkles (like state changes)
+                    # are correctly attributed to the tonic that triggered them.
+                    sp_stck.source = (instance, sparkle.__name__)
+
                     if sparkle_count:
                         sparkle_count -= 1
 
-                    # State transitions MOGEN NOOIT onderbroken worden!
-                    # Drain de extra_sparkles altijd volledig af.
+                    # State transitions must never be interrupted.
+                    # Drain the extra_sparkles completely.
                     while self.extra_sparkles:
-                        instance, sparkle, args, kwargs = self.extra_sparkles.pop(0)
-                        self.execute_with_testlog(instance, sparkle, args, kwargs, status, contract)
+                        instance_ex, sparkle_ex, args_ex, kwargs_ex = self.extra_sparkles.pop(0)
+                        self.execute_with_testlog(instance_ex, sparkle_ex, args_ex, kwargs_ex, status, contract)
                         if sparkle_count:
                             sparkle_count -= 1
-
 
                 except queue.Empty:
                     pass
@@ -3444,15 +3937,16 @@ class ttDistiller(ttCatalyst):
             status.update({'status': 'catalyst finished'})
             status.setdefault('stop_condition', []).append('catalyst finished')
 
+        if hasattr(self, 'active_status'):
+            del self.active_status
         status.update({'end@': time.time()})
         return status
 
     def execute_with_testlog(self, instance, sparkle, args, kwargs, status, contract):
         def _freeze_value(value):
             """
-            Maakt een statische snapshot van een variabele.
-            Zorgt ervoor dat dynamische objecten (zoals ttLiquid) worden omgezet
-            naar hun huidige string-representatie.
+            Creates a static snapshot of a variable.
+            Ensures dynamic objects are converted to their string representation.
             """
             type_name = type(value).__name__
             if type_name == 'ttLiquid':
@@ -3488,19 +3982,24 @@ class ttDistiller(ttCatalyst):
             if hasattr(instance, p)
         }
 
-        status['sparkle_trace'].append({
+        src = sp_stck.source
+        step_status = {
             'id': instance.id,
             'tonic': instance.name,
             'sparkle': sparkle.__name__,
             'args': args,
             'kwargs': kwargs,
-            'source': sp_stck.source,
+            'source': src,
+            'source_id': sp_stck.source_tonic_id,
+            'source_name': sp_stck.source_tonic_name,
+            'source_sparkle': sp_stck.source_sparkle_name,
             'at_enter': {
                 '@': time.time(),
                 'state': instance.get_current_state_name(),
+                'life_cycle': instance.life_cycle.name,
                 'probes': probes_at_enter,
             }
-        })
+        }
 
         # 3. Execute the Sparkle
         sp_stck.push(instance, sparkle.__name__)
@@ -3514,14 +4013,16 @@ class ttDistiller(ttCatalyst):
             if hasattr(instance, p)
         }
 
-        status['sparkle_trace'][-1].update({
+        step_status.update({
             'at_exit': {
                 '@': time.time(),
                 'state': instance.get_current_state_name(),
+                'life_cycle': instance.life_cycle.name,
                 'probes': probes_at_exit,
                 'sparkling': self.sparkling,
             }
         })
+        status['sparkle_trace'].append(step_status)
 
         # 5. Evaluate stop conditions
         just_executed = {
@@ -3533,6 +4034,8 @@ class ttDistiller(ttCatalyst):
     def _evaluate_contract(self, contract, status, just_executed):
         """
         Evaluates both global legacy conditions and the new per-tonic conditions.
+        Applies an OR-logic within a single tonic (any condition met marks it as matched).
+        Ensures tonics are only counted once per distiller run.
         """
         if 'contract_met' in status.get('stop_condition', []):
             return True
@@ -3552,10 +4055,25 @@ class ttDistiller(ttCatalyst):
         if not tonics_dict:
             return False
 
-        matched_tonics_count = 0
-        matched_details = {}  # to store matches
+        # Determine target count
+        target_count = contract.get('stop_match_count', 1)
+        if target_count == 'all':
+            target_count = len(tonics_dict)
+
+        # Retrieve or initialize the persistent details tracking before the loop
+        details = status.get('contract_details', {
+            'match_count': 0,
+            'target_count': target_count,
+            'matched_tonics': {}
+        })
+
+        new_matches_found = 0
 
         for tonic_name, rules in tonics_dict.items():
+            # Skip if this tonic has already fulfilled its contract in a previous sparkle
+            if tonic_name in details['matched_tonics']:
+                continue
+
             tonic = self.ledger.get_tonic_by_name(tonic_name)
             if not tonic:
                 continue
@@ -3579,42 +4097,70 @@ class ttDistiller(ttCatalyst):
                     if hasattr(tonic, probe_name) and getattr(tonic, probe_name) == expected_val:
                         match_reasons.append(f"probe: {probe_name} == {expected_val}")
 
-            # If this tonic hit any of its rules, record it
+            # If this tonic hit any of its rules, record it permanently
             if match_reasons:
-                matched_tonics_count += 1
-                matched_details[tonic_name] = match_reasons
+                details['matched_tonics'][tonic_name] = match_reasons
+                new_matches_found += 1
 
-        # Determine target count (AND vs OR logic)
-        target_count = contract.get('stop_match_count', 1)
-        if target_count == 'all':
-            target_count = len(tonics_dict)
+        # Apply the newly found matches to the persistent counter
+        details['match_count'] += new_matches_found
+        status['contract_details'] = details
 
         # Did we reach the required number of matched tonics?
-        if matched_tonics_count >= target_count:
-            # 1. Safely add the static flag
+        if details['match_count'] >= details['target_count']:
             status.setdefault('stop_condition', []).append('contract_met')
-
-            # 2. Add the detailed metadata for the developer/tester
-            status['contract_details'] = {
-                'match_count': matched_tonics_count,
-                'target_count': target_count,
-                'matched_tonics': matched_details
-            }
             return True
 
         return False
+
+    def inject_sync_trace(self, instance, method_name, source):
+        """
+        Injects a trace entry into the log for synchronous methods like __init__.
+        """
+        if not hasattr(self, 'active_status'):
+            return
+
+        source_id = source[2] if source and len(source) > 2 else -1
+        source_name = source[0].name if source and source[0] else 'None'
+        source_sparkle = source[1] if source and len(source) > 1 else 'None'
+
+        trace_entry = {
+            'id': getattr(instance, 'id', -1),
+            'tonic': getattr(instance, 'name', 'Unknown'),
+            'sparkle': method_name,
+            'source': source,
+            'source_id': source_id,
+            'source_name': source_name,
+            'source_sparkle': source_sparkle,
+            'at_enter': {
+                '@': time.time(),
+                'state': '--',
+                'life_cycle': 'ínit',
+                'probes': {},
+            },
+            'at_exit': {
+                '@': time.time(),
+                'state': '--',
+                'life_cycle': 'init',
+                'probes': {},
+                'sparkling': getattr(self, 'sparkling', False),
+            }
+        }
+
+        self.active_status.setdefault('sparkle_trace', []).append(trace_entry)
+
     def finish_distiller(self, timeout=0.5, contract=None):
-        for liq in self.ledger.tonics:
+        for liq in list(self.ledger.tonics.values()):
             if isinstance(liq, ttLiquid):
                 liq.finish()
-            elif isinstance(liq, self.ledger.TonicReservation):
+            elif isinstance(liq, self.ledger.Reservation):
                 self.ledger.unregister(liq)
 
         stat = self.sparkle(timeout=timeout, contract=contract)
 
-        # Forced reset of the ledger to create a new singleton when distiller is restarted.
-        self.ledger._instance = None
-        self.ledger._singleton_init_done = False
+        # # Forced reset of the ledger to create a new singleton when distiller is restarted.
+        # self.ledger._instance = None
+        # self.ledger._singleton_init_done = False
         return stat
 
     def teardown_test_environment(self):
@@ -3631,7 +4177,7 @@ class ttDistiller(ttCatalyst):
 
         # 2. Force the Ledger reset and wait for dangling threads
         if ttLedger._instance:
-            for t in ttLedger._instance.tonics:
+            for t in list(ttLedger._instance.tonics.values()):
                 if t and hasattr(t, 'sparkling') and t.id > 0:
                     start_t = time.time()
                     while t.sparkling and time.time() - start_t < 1.0:
@@ -3639,14 +4185,14 @@ class ttDistiller(ttCatalyst):
 
             # Clear out the administration
             ttLedger._instance.records = []
-            ttLedger._instance.tonics = []
+            ttLedger._instance.tonics = {}
             ttLedger._instance.formula = None
 
         # 3. Destroy the Singleton locks
         ttLedger._instance = None
         ttLedger._singleton_init_done = False
 
-    def stat_print(self, status, filter=None):
+    def stat_print(self, statuses, filter=None):
         import time
         print('=== Sparkling ==')
 
@@ -3659,38 +4205,354 @@ class ttDistiller(ttCatalyst):
         else:
             raise TypeError('filter is not None, a number or a list of numbers')
 
-        for t in status.get('sparkle_trace', []):
-            if filter is None or t['id'] in filter:
-                e = t['at_enter']
-                x = t['at_exit']
-                ts = e['@']
-                te = x['@']
-                l_ts = f'{time.strftime("%H%M%S", time.localtime(ts))}.{int((ts - int(ts)) * 1000):03d}'
-                l_te = f'{time.strftime("%H%M%S", time.localtime(te))}.{int((te - int(te)) * 1000):03d}'
-                l_duration = f'{(te - ts):2.3f}'
-                s = t['source']
-                src = (s[0].name if s[0] else 'None') + '.' + s[1]
+        named_statuses = self._normalize_statuses(statuses)
 
-                print(
-                    f"{t['id']:03d} - {t['tonic']}.{t['sparkle']} ( {t['args']}, {t['kwargs']} ) <-- {src}\n"
-                    f"   at enter                                 at exit\n"
-                    f"   {l_ts}                               {l_te}                               < {l_duration}s\n"
-                    f"   {e['state']:.<40} {x['state']:.<40} < state"
+        for name, status in named_statuses:
+            if name:
+                print(f"--- Note: {name} ---")
+
+            for t in status.get('sparkle_trace', []):
+                if filter is None or t['id'] in filter:
+                    e = t['at_enter']
+                    x = t['at_exit']
+                    ts = e['@']
+                    te = x['@']
+                    l_ts = f'{time.strftime("%H%M%S", time.localtime(ts))}.{int((ts - int(ts)) * 1000):03d}'
+                    l_te = f'{time.strftime("%H%M%S", time.localtime(te))}.{int((te - int(te)) * 1000):03d}'
+                    l_duration = f'{(te - ts):2.3f}'
+                    s = t['source']
+                    src = (s[0].name if s[0] else 'None') + '.' + s[1]
+
+                    print(
+                        f"{t['id']:03d} - {t['tonic']}.{t['sparkle']} ( {t.get('args', [])}, {t.get('kwargs', {})} ) <-- {src}\n"
+                        f"   at enter                                 at exit\n"
+                        f"   {l_ts}                               {l_te}                               < {l_duration}s\n"
+                        f"   {e['state']:.<40} {x['state']:.<40} < state"
+                    )
+                    pe = e.get('probes', {})
+                    px = x.get('probes', {})
+                    p = sorted(set(pe.keys()) | set(px.keys()))
+                    for key in p:
+                        print(f"   {str(pe.get(key, '-')):.<40} {str(px.get(key, '-')):.<40} < {key}")
+                    print()
+
+            dur = status.get("end@", 0) - status.get("start@", 0)
+            print(
+                f'>> stopped : {status.get("stop_condition", [])}, duration {dur:2.03f}s, Catalyst Status {status.get("status", "unknown")}')
+
+    # =========================================================================
+    # Markdown Report Generator API
+    # =========================================================================
+
+    def _normalize_statuses(self, statuses):
+        """
+        Normalizes input to a list of tuples: [(name_or_note, status_dict), ...]
+        Handles:
+        - Single status dictionary
+        - List/Tuple of status dictionaries
+        - Dictionary mapping names/notes to status dictionaries
+        - Single tuple (name_or_note, status_dictionary)
+        - List/Tuple of tuples [(name, dict), (name, dict)]
+        """
+        if isinstance(statuses, dict):
+            if 'sparkle_trace' in statuses and 'status' in statuses:
+                return [(None, statuses)]
+            return list(statuses.items())
+
+        elif isinstance(statuses, (list, tuple)):
+            if not statuses:
+                return []
+
+            # Check if it is a single (name, trace) tuple directly passed
+            if len(statuses) == 2 and (isinstance(statuses[0], str) or statuses[0] is None):
+                if isinstance(statuses[1], dict) and 'sparkle_trace' in statuses[1]:
+                    return [statuses]
+
+            # Check if it is a sequence of tuples
+            if isinstance(statuses[0], tuple):
+                return list(statuses)
+
+            # Otherwise, treat as a flat sequence of trace dictionaries
+            return [(None, s) for s in statuses]
+
+        return [(None, statuses)]
+    def md_create(self, title="TaskTonic Distiller Report"):
+        """Initializes a new markdown report."""
+        self._md_document = [f"# {title}", ""]
+
+    def md_add_txt(self, text):
+        """Appends plain text or custom markdown to the report."""
+        self._md_document.extend([text, ""])
+
+    def md_add_ledger(self):
+        """Appends the current state of the ledger as a code block."""
+        dump = self.ledger.sdump()
+        self._md_document.extend(["### Ledger Dump", "````text", dump, "````", ""])
+
+    def md_add_mermaid_flow(self, statuses, test_names=None):
+        """
+        Generates a Mermaid sequence diagram based on the provided status log(s).
+        Allows passing a list of tuples `[(note, status), ...]` to annotate the flow.
+        """
+        named_statuses = self._normalize_statuses(statuses)
+        self._md_document.extend(["### Execution Flow", "````mermaid", "sequenceDiagram", "    autonumber"])
+
+        participants = {}
+        for name, status in named_statuses:
+            for trace in status.get('sparkle_trace', []):
+                participants[trace['id']] = trace['tonic']
+                src_obj = trace['source'][0]
+
+                if src_obj:
+                    participants[trace['source_id']] = trace['source_name']
+
+        self._md_document.append('    actor Tester as Tester')
+        for key in sorted(participants.keys()):
+            participant_name = participants[key]
+            safe_alias = participant_name.replace(".", "_").replace(" ", "_")
+            self._md_document.append(f'    participant {safe_alias} as {participant_name}')
+
+        self._md_document.append("")
+
+        # Create a valid Mermaid span (first actor, last actor) instead of a full list
+        all_aliases = ["Tester"]
+        for k in sorted(participants.keys()):
+            all_aliases.append(participants[k].replace(".", "_").replace(" ", "_"))
+
+        if len(all_aliases) > 1:
+            span_str = f"{all_aliases[0]}, {all_aliases[-1]}"
+        else:
+            span_str = all_aliases[0]
+
+        if test_names:
+            if not isinstance(test_names, list):
+                test_names = [test_names]
+            for test_name in test_names:
+                self._md_document.append(f"    Note over {span_str}: {test_name}")
+            self._md_document.append("")
+
+        for note_name, status in named_statuses:
+            if note_name:
+                self._md_document.append(f"    Note over {span_str}: {note_name}")
+                self._md_document.append("")
+
+            for trace in status.get('sparkle_trace', []):
+                target_alias = trace['tonic'].replace(".", "_").replace(" ", "_")
+                src_obj = trace['source'][0]
+
+                if src_obj:
+                    src_alias = src_obj.name.replace(".", "_").replace(" ", "_")
+                else:
+                    src_alias = "Tester"
+
+                sparkle_name = trace['sparkle']
+                self._md_document.append(f"    {src_alias}->>{target_alias}: {sparkle_name}")
+
+                note = ""
+
+                state_in = trace['at_enter']['state']
+                state_out = trace['at_exit']['state']
+
+                if state_in != state_out:
+                    note += f"state: {state_in} -> {state_out}<br>"
+
+                probes_in = trace['at_enter'].get('probes', {})
+                probes_out = trace['at_exit'].get('probes', {})
+                for probe_key in set(probes_in.keys()).union(probes_out.keys()):
+                    val_in = probes_in.get(probe_key)
+                    val_out = probes_out.get(probe_key)
+                    if val_in != val_out:
+                        note += f"{probe_key}: {val_in} -> {val_out}<br>"
+
+                if note:
+                    self._md_document.append(f"    note over {target_alias}: {note[:-4]}")
+
+        self._md_document.extend(["````", ""])
+
+    def md_add_trace_table(self, statuses):
+        """
+        Generates a detailed table of the sparkle trace log from multiple statuses.
+        Includes relative execution time and life cycle changes.
+        """
+        named_statuses = self._normalize_statuses(statuses)
+        self._md_document.extend([
+            "### Sparkle Trace Log",
+            "| Time | ID | Tonic | Sparkle | Source | State (In &rarr; Out) | Life Cycle (In &rarr; Out) | Duration |",
+            "|---|---|---|---|---|---|---|---|"
+        ])
+
+        start_time = None
+        for name, status in named_statuses:
+            if start_time is None:
+                start_time = self.ledger.formula.get('tasktonic/project/started@', 0)
+
+            for trace in status.get('sparkle_trace', []):
+                t_id = f"{trace['id']:03d}"
+                tonic = trace['tonic']
+                sparkle = trace['sparkle']
+                src_obj = trace['source'][0]
+
+                if src_obj:
+                    src_str = f"{src_obj.name}.{trace['source'][1]}"
+                else:
+                    src_str = "TestCode"
+
+                time_in = trace['at_enter']['@']
+                relative_time = time_in - start_time
+                time_str = f"+{relative_time:.3f}s"
+
+                state_in = trace['at_enter']['state']
+                state_out = trace['at_exit']['state']
+
+                lc_in = trace['at_enter'].get('life_cycle', '-')
+                lc_out = trace['at_exit'].get('life_cycle', '-')
+
+                duration = trace['at_exit']['@'] - trace['at_enter']['@']
+
+                row = (
+                    f"| {time_str} | {t_id} | {tonic} | {sparkle} | {src_str} | "
+                    f"{state_in} &rarr; {state_out} | {lc_in} &rarr; {lc_out} | {duration:.4f}s |"
                 )
-                pe = e.get('probes', {})
-                px = x.get('probes', {})
-                p = sorted(set(pe.keys()) | set(px.keys()))
-                for key in p:
-                    print(f"   {str(pe.get(key, '-')):.<40} {str(px.get(key, '-')):.<40} < {key}")
-                print()
+                self._md_document.append(row)
 
-        dur = status["end@"] - status["start@"]
-        print(f'>> stopped : {status["stop_condition"]}, duration {dur:2.03f}s, Catalyst Status {status["status"]}')
+        self._md_document.append("")
+
+        if named_statuses:
+            last_status = named_statuses[-1][1]
+            stop_conditions = ", ".join(last_status.get('stop_condition', []))
+            self._md_document.extend([f"**Stop Conditions Met:** `{stop_conditions}`", ""])
+
+    def md_add_contract_details(self, statuses):
+        """Appends a table showing the evaluated contract stop conditions per tonic."""
+        named_statuses = self._normalize_statuses(statuses)
+
+        if not named_statuses:
+            return
+
+        last_status = named_statuses[-1][1]
+        details = last_status.get('contract_details')
+        if not details:
+            return
+
+        self._md_document.extend([
+            "### Contract Evaluation Details",
+            f"**Match Count:** {details.get('match_count', 0)} / {details.get('target_count', 'All')}",
+            "",
+            "| Tonic | Matched Reasons |",
+            "|---|---|"
+        ])
+
+        for tonic, reasons in details.get('matched_tonics', {}).items():
+            reasons_str = ", ".join(reasons)
+            self._md_document.append(f"| {tonic} | {reasons_str} |")
+
+        self._md_document.append("")
+
+    def md_add_performance_top(self, statuses, top_n=5):
+        """Appends a table of the slowest sparkles across all provided statuses."""
+        named_statuses = self._normalize_statuses(statuses)
+        timed_traces = []
+
+        for name, status in named_statuses:
+            for trace in status.get('sparkle_trace', []):
+                duration = trace['at_exit']['@'] - trace['at_enter']['@']
+                timed_traces.append((duration, trace))
+
+        if not timed_traces:
+            return
+
+        timed_traces.sort(key=lambda x: x[0], reverse=True)
+        top_traces = timed_traces[:top_n]
+
+        self._md_document.extend([
+            f"### Performance: Top {top_n} Slowest Sparkles",
+            "| Duration | Tonic | Sparkle |",
+            "|---|---|---|"
+        ])
+
+        for duration, trace in top_traces:
+            self._md_document.append(f"| {duration:.4f}s | {trace['tonic']} | {trace['sparkle']} |")
+
+        self._md_document.append("")
+
+    def md_add_probe_history(self, statuses, sort_by_tonic=False, filter_tonics=None):
+        """
+        Appends a table showing the mutations of tracked probes during execution.
+        Supports time tracking, sorting, and filtering by tonic name.
+        """
+        named_statuses = self._normalize_statuses(statuses)
+        self._md_document.extend([
+            "### Probe Mutations",
+            "| Time | Tonic | Sparkle | Probe | Old Value | New Value |",
+            "|---|---|---|---|---|---|"
+        ])
+
+        if filter_tonics and not isinstance(filter_tonics, list):
+            filter_tonics = [filter_tonics]
+
+        mutations = []
+        start_time = None
+
+        for name, status in named_statuses:
+            if start_time is None:
+                start_time = status.get('start@', 0.0)
+
+            for trace in status.get('sparkle_trace', []):
+                tonic_name = trace['tonic']
+
+                if filter_tonics:
+                    if tonic_name not in filter_tonics:
+                        continue
+
+                probes_in = trace['at_enter'].get('probes', {})
+                probes_out = trace['at_exit'].get('probes', {})
+
+                time_in = trace['at_enter']['@']
+                relative_time = time_in - start_time
+
+                for probe_key in set(probes_in.keys()).union(probes_out.keys()):
+                    val_in = probes_in.get(probe_key)
+                    val_out = probes_out.get(probe_key)
+
+                    if val_in != val_out:
+                        mutations.append({
+                            'time': relative_time,
+                            'tonic': tonic_name,
+                            'sparkle': trace['sparkle'],
+                            'probe': probe_key,
+                            'val_in': val_in,
+                            'val_out': val_out
+                        })
+
+        if sort_by_tonic:
+            mutations.sort(key=lambda x: (x['tonic'], x['time']))
+
+        if mutations:
+            for m in mutations:
+                time_str = f"+{m['time']:.3f}s"
+                row = (
+                    f"| {time_str} | {m['tonic']} | {m['sparkle']} | "
+                    f"{m['probe']} | `{m['val_in']}` | `{m['val_out']}` |"
+                )
+                self._md_document.append(row)
+        else:
+            self._md_document.append("| - | - | - | No probe mutations detected | - | - |")
+
+        self._md_document.append("")
+
+    def md_get_output(self):
+        """Returns the fully compiled markdown document as a string."""
+        return "\n".join(getattr(self, '_md_document', ["*No markdown generated.*"]))
+
+    def md_save_to_file(self, filepath):
+        """Convenience method to save the markdown directly to a file."""
+        with open(filepath, 'w', encoding='utf-8') as f:
+            f.write(self.md_get_output())
 ```
 
 ## `File: TaskTonic\ttTonicStore\__init__.py`
 ```python
-from .ttDistiller import ttDistiller
+from .ttDistiller import ttDistiller, ttDistillerFormula
 from .ttStore import ttStore
 from .ttTimerScheduled import (ttTimerEveryYear, ttTimerEveryMonth, ttTimerEveryWeek, ttTimerEveryDay,
                                ttTimerEveryHour, ttTimerEveryMinute)
@@ -3800,7 +4662,7 @@ class ttPysideWidget(ttPysideMixin, QWidget, ttTonic, metaclass=ttPysideMeta):
         pass
 
     def closeEvent(self, event):
-        if self.finishing:
+        if self.life_cycle.isfinishing():
             event.accept()
         else:
             event.ignore()
@@ -3824,7 +4686,7 @@ class ttPysideWindow(ttPysideMixin, QMainWindow, ttTonic, metaclass=ttPysideMeta
         QMainWindow.__init__(self, qt_parent)
 
     def closeEvent(self, event):
-        if self.finishing:
+        if self.life_cycle.isfinishing():
             event.accept()
         else:
             event.ignore()
@@ -3910,7 +4772,9 @@ class ttPyside6Ui(ttCatalyst, QObject, metaclass=ttPysideMeta):
                 self._process_extra_sparkles()
 
             except queue.Empty:
-                pass
+                # Idle moment: queue is empty, so we perform exactly 1 cleanup chunk
+                if self.ledger.cleanup_pending():
+                    self.ledger.do_cleanup()
             except RuntimeError as e:
                 # Vangt "Internal C++ object already deleted" veilig op
                 # en voorkomt dat de hele Catalyst queue vastloopt!
@@ -3939,12 +4803,21 @@ class ttPyside6Ui(ttCatalyst, QObject, metaclass=ttPysideMeta):
         while next_timer_expire == 0.0:
             next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60
 
+        # Yield to Qt event loop, but force a fast wakeup if cleanup is pending
+        if self.ledger.cleanup_pending():
+            next_timer_expire = min(next_timer_expire, 0.001)
+
         self._heartbeat_timer.stop()
+
         if next_timer_expire > 0.0:
             ms = max(0, int(next_timer_expire * 1000))
             self._heartbeat_timer.start(ms)
 
     def _on_qt_timer_timeout(self):
+        # Kickstart a cleanup cycle if needed when a timer expires
+        if self.catalyst_queue.empty() and self.ledger.cleanup_pending():
+            QCoreApplication.postEvent(self, SparkleEvent(None))
+
         self._schedule_next_timer()
 ```
 
@@ -3964,7 +4837,7 @@ class ttStore(ttTonic, Store):
     """
 
     # Determines service name in ttEssenceMeta logic
-    _tt_is_service = 'store'
+    _tt_is_service = True
 
     def __init__(self, *args, **kwargs):
         ttTonic.__init__(self, *args, **kwargs)
@@ -4492,7 +5365,7 @@ class ttTkinterFrame(ttTkinterMixin, tk.Frame, ttTonic):
 ## `File: TaskTonic\ttTonicStore\ttNetworking\__init__.py`
 ```python
 from .ttSelectorService import SelectorService
-from .ttTcpSockets import TcpSocketHandler, TcpStrSocketHandler, TcpDictSocketHandler
+from .ttTcpSockets import TcpServer, TcpSocketHandler, TcpStrSocketHandler, TcpDictSocketHandler
 from .ttUdpSockets import UdpSocketHandler, UdpDictSocketHandler
 from .ttHttpSockets import HttpServerHandler, HttpClientHandler
 
@@ -4597,6 +5470,8 @@ class SelectorService(ttCatalyst):
             try:
                 # Block efficiently at the OS level
                 events = self.selector.select(timeout=next_timer_expire)
+
+                sp_stck.push(self, 'os_network_event')
                 for key, mask in events:
                     sock = key.fileobj
                     mode, rd_sparkle, wr_sparkle = key.data
@@ -4634,6 +5509,7 @@ class SelectorService(ttCatalyst):
                         conn, addr = sock.accept()
                         conn.setblocking(False)
                         rd_sparkle(conn, addr)
+                sp_stck.pop()
 
             except TimeoutError:
                 pass
@@ -4750,28 +5626,103 @@ import pickle
 from TaskTonic import ttTonic, ttLog, ttTimerSingleShot
 from .ttSelectorService import SelectorService
 
+def _get_networking_selector_service():
+    from TaskTonic import ttLedger
+    ledger = ttLedger()
+    nss = ledger.get_service_by_name('networking_selector_service')
+    if not nss:
+        nss = SelectorService(catalyst=-1, log_mode=ttLog.QUIET)
+    return nss
+
+class TcpServer:
+    # Launching class for a TCP server
+    #   select the service depending on de host and port
+    def __new__(cls, port=-1, host='0.0.0.0', name=None, max_clients=1, on_new_sparkle=None, **kwargs):
+        if name is None:
+            name = f"tcp_server_{host.replace('.', '_').replace(':', '_')}:{port}"
+        return _TcpServer(port=port, host=host, name=name, max_clients=max_clients, on_new_sparkle=on_new_sparkle, **kwargs)
+
+    def __init__(self, port=-1, host='0.0.0.0', name=None, max_clients=1, on_new_sparkle=None, **kwargs):
+        pass
+
+
+class _TcpServer(ttTonic):
+    _tt_is_service = True
+
+    def __init__(self, port=-1, host='0.0.0.0', name=None, max_clients=1, on_new_sparkle=None, **kwargs):
+        nss = _get_networking_selector_service()
+        super().__init__(name=name, catalyst=nss.catalyst, **kwargs)
+
+        if port == -1:
+            raise ValueError("Port must be specified for server")
+
+        self.port = port
+        self.host = host
+        self.max_clients = max_clients
+        self.server_socket = None
+        self.socket_queue = []
+        self.socket_handler_queue = []
+        self.on_new_sparkle = on_new_sparkle
+
+    def _tt_post_init_action(self):
+        super()._tt_post_init_action()
+        self.selector_handler = SelectorService()
+
+    def _tt_init_service_base(self, base, *args, on_new_sparkle=None, **kwargs):
+        if isinstance(base, TcpSocketHandler):
+            self.ttse__on_new_socket_handler(base, on_new_sparkle)
+
+    def ttse__on_start(self):
+        self.log(f'Init server: {self.host}:{self.port}')
+        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_socket.bind((self.host, self.port))
+        self.server_socket.listen(self.max_clients)
+        self.server_socket.setblocking(False)
+        self.to_state('server_wait_for_connection')
+        self.selector_handler.register(self.server_socket, self, rd=1, mode=2, rd_sparkle=self.ttse__on_new_connection)
+
+    def ttse__on_new_connection(self, conn, addr):
+        # check is base (ie a session manager) wants a notification on new connection
+        if self.on_new_sparkle: self.on_new_sparkle(addr)
+        if self.socket_handler_queue:
+            sh, on_new_sparkle = self.socket_handler_queue.pop(0)
+            self.log(f'New connection for {self.name}: {addr} to {sh.name}')
+            on_new_sparkle(conn, addr)
+        else:
+            self.log(f'New connection for {self.name}: {addr} in queue')
+            self.socket_queue.append((conn, addr))
+
+    def ttse__on_new_socket_handler(self, sh, on_new_sparkle=None):
+        if on_new_sparkle is None:
+            on_new_sparkle = getattr(sh, 'ttse__on_new_server_connection', None)
+            if on_new_sparkle is None:
+                on_new_sparkle = getattr(sh, f'ttse__on_new_{self.name}_connection', None)
+                if on_new_sparkle is None:
+                    raise RuntimeError(f'Handler {sh.name} does not have a sparkle to handle new server connection')
+
+        if self.socket_queue:
+            conn, addr = self.socket_queue.pop(0)
+            self.log(f'Queued connection for {self.name}: {addr} to {sh.name}')
+            on_new_sparkle(conn, addr)
+        else:
+            self.log(f'Queued socket handler for {self.name}: {sh.name}')
+            self.socket_handler_queue.append((sh, on_new_sparkle))
+
+    def ttse__on_finished(self):
+        self.selector_handler.unregister(sock=self.server_socket)
+        self.server_socket.close()
+        for conn, _ in self.socket_queue: conn.close()
+
+
 
 class TcpSocketHandler(ttTonic):
-    def __init__(self, as_server=None, as_client=None, host=None, port=None, **kwargs):
-        from TaskTonic import ttLedger
-        ledger = ttLedger()
+    def __init__(self, as_server=None, as_client=None, use_server=None,
+                 host=None, port=None, **kwargs):
 
-        srv = ledger.get_service_essence('networking_selector_service')
-        if not srv:
-            srv = SelectorService(log_mode=ttLog.QUIET)
+        nss = _get_networking_selector_service()
+        super().__init__(catalyst=nss.catalyst, **kwargs)
 
-        super().__init__(catalyst=srv.catalyst, **kwargs)
-
-        if as_server is not None and as_client is not None:
-            raise ValueError('Make up your mind error: cannot specify both as_server and as_client')
-
-        self.as_server = as_server if as_server is not None else not as_client
-        self.server_host = host if host is not None else 'localhost'
-        self.server_port = port if port is not None else '5555'
-        self.server_addr = f'{host}:{port}'
-
-        self.selector_handler = SelectorService()
-        self.server_socket = None
         self.comm_socket = None
         self.comm_addr = None
         self.retry = 0
@@ -4779,8 +5730,29 @@ class TcpSocketHandler(ttTonic):
         self.send_buf = b''
         self.buffering_send = False
 
+        self.host = host
+        self.port = port
+
+        self.server = None
+        if use_server is not None:
+            self.server = TcpServer(name=use_server)
+            self.as_server = True
+        elif as_server is not None and as_server:
+            if host is None or port is None:
+                raise ValueError('host and port must be specified when as_server is True')
+            self.server = TcpServer(host=host, port=port, max_clients=1)
+            self.as_server = True
+        elif as_client is not None and as_client:
+            self.as_server = False
+        else:
+            raise ValueError('Wrong configuration of as_server, as_client and use_server')
+
+    def _tt_post_init_action(self):
+        super()._tt_post_init_action()
+        self.selector_handler = SelectorService()
+
     def ttse__on_start(self):
-        st_init = 'init_server' if self.as_server else 'init_client'
+        st_init = 'server_wait_for_connection' if self.as_server else 'init_client'
         self.log(st_init)
         self.to_state(st_init)
         self.ttsc__start_init()
@@ -4789,34 +5761,21 @@ class TcpSocketHandler(ttTonic):
         if hasattr(self.base, 'ttse__on_socket_status'):
             self.base.ttse__on_socket_status(self.get_active_state())
 
-    def ttsc_init_server__start_init(self):
-        self.log(f'Init server: {self.server_addr}')
-        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server_socket.bind((self.server_host, self.server_port))
-        self.server_socket.listen(1)
-        self.server_socket.setblocking(False)
-        self.to_state('server_wait_for_connection')
-        self.selector_handler.register(self.server_socket, self, rd=1, mode=2, rd_sparkle=self.ttse__on_server_rd)
-
-    def ttse_server_wait_for_connection__on_server_rd(self, conn, addr):
-        self.selector_handler.unregister(sock=self.server_socket)
-        self.server_socket.close()
-        self.server_socket = None
-
+    def ttse_server_wait_for_connection__on_new_server_connection(self, conn, addr):
         self.comm_socket = conn
         self.comm_addr = addr
         self.to_state('connected')
         self.selector_handler.register(self.comm_socket, self, rd=1)
 
+
     def ttsc_init_client__start_init(self):
-        self.log(f'Init client: connect to {self.server_addr}')
+        self.log(f'Init client: connect to {self.host}:{self.port}')
         self.comm_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.comm_socket.setblocking(False)
 
         try:
             self.selector_handler.register(self.comm_socket, self, wr=1)
-            self.comm_socket.connect((self.server_host, self.server_port))
+            self.comm_socket.connect((self.host, self.port))
         except BlockingIOError as e:
             if e.errno == errno.EINPROGRESS or e.errno == errno.WSAEWOULDBLOCK:
                 self.to_state('client_wait_for_connection')
@@ -4824,7 +5783,7 @@ class TcpSocketHandler(ttTonic):
             else:
                 raise e
 
-        self.comm_addr = f'{self.server_host}:{self.server_port}'
+        self.comm_addr = f'{self.host}:{self.port}'
         self.to_state('connected')
         self.selector_handler.modify(self.comm_socket, rd=1, wr=0)
 
@@ -4844,7 +5803,7 @@ class TcpSocketHandler(ttTonic):
                 self.to_state('wait_for_retry')
             return
 
-        self.comm_addr = f'{self.server_host}:{self.server_port}'
+        self.comm_addr = f'{self.host}:{self.port}'
         self.to_state('connected')
         self.selector_handler.modify(self.comm_socket, rd=1, wr=0)
 
@@ -4924,11 +5883,6 @@ class TcpSocketHandler(ttTonic):
             self.comm_socket.close()
             self.comm_socket = None
 
-        if self.server_socket:
-            self.selector_handler.unregister(sock=self.server_socket)
-            self.server_socket.close()
-            self.server_socket = None
-
 
 class TcpStrSocketHandler(TcpSocketHandler):
     def send_data_conversion(self, str_data):
@@ -4981,7 +5935,7 @@ class UdpSocketHandler(ttTonic):
         ledger = ttLedger()
 
         # REQUEST THE SERVICE
-        srv = ledger.get_service_essence('networking_selector_service')
+        srv = ledger.get_service_by_name('networking_selector_service')
         if not srv:
             srv = SelectorService(log_mode=ttLog.QUIET)
 
@@ -5169,6 +6123,463 @@ class HttpClientHandler(TcpSocketHandler):
             return res
 
         return []
+```
+
+## `File: TaskTonic\ttTonicStore\ttSyncStore\_TaskTonic Distributed Store - Architecture and Implementation Plan.md`
+# TaskTonic Distributed Store: Architecture & Implementation Plan
+
+## Overview
+
+The TaskTonic Distributed Store extension enables seamless, real-time synchronization of the `ttStore` across multiple TaskTonic applications over an IP network. It utilizes a highly optimized **Master/Session (Slave) topology**, a client-driven subscription model, on-the-fly path compression, and intelligent handling of complex data structures like `StoreLinks`.
+
+---
+
+## 1. Master/Session Architecture
+
+To ensure a clean state machine and non-blocking execution, the network layer strictly separates connection management from data synchronization.
+
+### Components
+
+* **`ttSyncMaster` (The Listener):** * Runs as a service on the primary node. 
+  * Opens a single TCP listening socket using the `SelectorService` with `mode=2` (accepting connections).
+  * Sole responsibility: Accept incoming connections and instantly spawn a dedicated `ttSyncSession` Tonic for each new client, handing over the generated communication socket.
+* **`ttSyncSession` (The Master-Side Worker):** * A dedicated Tonic that handles 1-on-1 communication with a specific Slave. 
+  * Registers the handed-over socket with the `SelectorService` using `mode=1` (read/write).
+  * Manages the path-compression dictionary for its specific connection.
+  * Handles incoming subscription requests from the Slave and subscribes to the local `ttStore` on the Slave's behalf.
+* **`ttSyncSlave` (The Client):** * Connects to the Master's IP.
+  * Dictates which data it wants to receive by sending explicit subscribe/unsubscribe commands.
+  * Subscribes to its own local `ttStore` to push local mutations back up to the Master.
+
+---
+
+## 2. Client-Driven Subscription Model
+
+To maximize flexibility and reduce network overhead, synchronization is **isolated per session and driven by the client**.
+
+1. **The Request:** Upon connection (or user interaction, like expanding a UI tree), the Slave sends a command:
+   
+   ```json
+   {"action": "subscribe", "paths": ["sensors/**", "settings/ui"]}
+   ```
+2. **The Execution:** The `ttSyncSession` on the Master receives this request and dynamically executes the subscriptions on the central `ttStore`, binding them to its own instance (the `owner`).
+3. **The Benefit:** This eliminates hardcoded configurations on the Master. Slaves (like a PySide6 debug app) can dynamically subscribe and unsubscribe from specific branches of the store on the fly.
+
+---
+
+## 3. Event Routing & Data Synchronization
+
+The synchronization engine relies on TaskTonic's native reactive Pub/Sub system, augmented with network-specific safeguards.
+
+### Infinite Loop Prevention (Source Tagging)
+
+To prevent a ping-pong echo of data between Master and Slave:
+
+1. All `ttSyncSession` and `ttSyncSlave` Tonics subscribe to the `ttStore` using the `ignore_source="net_sync"` parameter.
+2. When receiving an update over TCP, the data is written to the local store using the context manager:
+   
+   ```python
+   with self.store.source("net_sync"):
+       self.store.set(path, value)
+   ```
+
+### Handling Mutations and Complex Types
+
+* **In-Place Mutations:** Standard Python list/dict in-place mutations (e.g., `my_list.append(x)` or `my_dict['key'] = 'new'`) **do not** trigger `ttStore` notifications. The sync engine ignores these. Developers must use strict TaskTonic path assignments (e.g., `set('list/#0/val', x)`) or replace the entire dictionary object to force a state change.
+* **StoreLinks:** If a path contains a `StoreLink`, the engine does not send a static copy of the data. It sends the link definition:
+  
+  ```json
+  {"$link": "system/target_path", "bubble_events": true}
+  ```
+  
+    The receiving node intercepts this signature and executes `item.link_to()` to recreate the actual proxy object locally, preserving functional alias trees across the network.
+
+---
+
+## 4. Protocol Optimization (Path Compression)
+
+To drastically reduce bandwidth and serialization overhead, absolute string paths are compressed into integer IDs on the fly. 
+
+### The Handshake & Mapping
+
+Both the `ttSyncSession` and `ttSyncSlave` maintain a synchronized bidirectional dictionary: `path_to_id` and `id_to_path`.
+
+1. **First Transmission (Registration):**
+   When a path is updated for the very first time on a specific connection, the sender assigns an auto-incrementing integer ID and sends the full definition:
+   
+   ```json
+   {"action": "update", "data": [{"id": 1, "p": "sensors/living_room/temp", "v": 21.5}]}
+   ```
+   
+   The receiver registers `ID 1` to that path, applies the value, and stores the mapping.
+2. **Subsequent Transmissions (Compressed):**
+   Any future update to that path omits the string entirely:
+   
+   ```json
+   {"action": "update", "data": [{"id": 1, "v": 22.0}]}
+   ```
+   
+   The receiver looks up `ID 1`, resolves the path, and updates the `ttStore`.
+
+---
+
+## 5. Plan of Action (Implementation Phases)
+
+**Phase 1: Foundation (Network & Topology)**
+
+* Implement `ttSyncMaster` (socket accept logic) and `ttSyncSession` (session handling).
+* Implement `ttSyncSlave` base class.
+* Validate stable TCP connections and teardown using the existing `ttNetworking` module.
+
+**Phase 2: The Compression Protocol & Client-Driven Sync**
+
+* Build the `PathCompressor` utility to manage the `path <-> id` translation tables.
+* Implement the `"subscribe"` and `"unsubscribe"` JSON actions.
+* Implement the payload batching logic (last-value wins per network tick).
+
+**Phase 3: Store Integration & Event Safety**
+
+* Wire the Tonics to `self.ledger.formula.subscribe` dynamically.
+* Implement the `net_sync
+
+### 6. Code basics
+
+**map structure**
+
+TaskTonic/
+      ttTonicStore/
+            ttSyncStore/
+                \_\_init__.py
+                ttPathCompressor.py
+                ttSyncMaster.py
+                ttSyncSlave.py
+
+
+## `File: TaskTonic\ttTonicStore\ttSyncStore\__init__.py`
+```python
+from .ttSyncMaster import ttSyncMaster
+from .ttSyncSlave import ttSyncSlave
+from .ttPathCompressor import PathCompressor
+```
+
+## `File: TaskTonic\ttTonicStore\ttSyncStore\ttPathCompressor.py`
+```python
+class PathCompressor:
+    """
+    A standalone utility class for compressing and decompressing string paths
+    into integer IDs to minimize network payload sizes.
+
+    Both the Master (SyncSession) and the Slave maintain their own instance
+    of this class per network connection.
+    """
+
+    def __init__(self):
+        self.path_to_id = {}
+        self.id_to_path = {}
+        self.next_id = 1
+
+    def get_or_create_id(self, path):
+        """
+        Used by the sender to compress a path before transmitting.
+
+        :param path: The string path to compress.
+        :return: A tuple containing the integer ID and a boolean flag
+                 indicating if this is a newly generated ID (True) or
+                 an existing one (False).
+        """
+        if path in self.path_to_id:
+            return self.path_to_id[path], False
+
+        new_id = self.next_id
+        self.next_id += 1
+
+        self.path_to_id[path] = new_id
+        self.id_to_path[new_id] = path
+
+        return new_id, True
+
+    def get_path(self, path_id):
+        """
+        Used by the receiver to decompress an incoming integer ID back
+        into a string path.
+
+        :param path_id: The integer ID to look up.
+        :return: The string path, or None if the ID is unknown.
+        """
+        return self.id_to_path.get(path_id, None)
+
+    def register_path(self, path_id, path):
+        """
+        Used by the receiver to register a new path-to-ID mapping that
+        was provided by the remote node.
+
+        :param path_id: The integer ID provided by the sender.
+        :param path: The string path it corresponds to.
+        """
+        self.id_to_path[path_id] = path
+        self.path_to_id[path] = path_id
+
+        # Ensure the internal ID generator stays ahead,
+        # useful for symmetric bidirectional connections.
+        if path_id >= self.next_id:
+            self.next_id = path_id + 1
+
+    def clear(self):
+        """
+        Resets the compressor. Used when a connection drops and a new
+        session needs to be established.
+        """
+        self.path_to_id.clear()
+        self.id_to_path.clear()
+        self.next_id = 1
+        
+```
+
+## `File: TaskTonic\ttTonicStore\ttSyncStore\ttSyncMaster.py`
+```python
+import socket
+from TaskTonic import ttTonic, ttLog, ttLedger
+from TaskTonic.ttTonicStore.ttNetworking import SelectorService, TcpDictSocketHandler
+from TaskTonic.ttTonicStore import ttStore
+from .ttPathCompressor import PathCompressor
+
+
+class ttSyncMaster(ttTonic):
+    """
+    The centralized synchronization server. Keeps the listening socket open
+    to accept multiple Slaves concurrently.
+    """
+    _tt_is_service = 'sync_master_service'
+
+    def __init__(self, host='0.0.0.0', port=5555, **kwargs):
+        ledger = ttLedger()
+        selector_service = ledger.get_service_by_name('networking_selector_service')
+
+        if not selector_service:
+            selector_service = SelectorService(log_mode=ttLog.QUIET)
+
+        super().__init__(catalyst=selector_service.catalyst, **kwargs)
+        self.host = host
+        self.port = port
+        self.server_socket = None
+        self.selector_handler = selector_service
+
+    def ttse__on_start(self):
+        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_socket.bind((self.host, self.port))
+        self.server_socket.listen(5)
+        self.server_socket.setblocking(False)
+
+        self.to_state('listening')
+        self.selector_handler.register(
+            self.server_socket, self, rd=1, mode=2,
+            rd_sparkle=self.ttse_listening__on_incoming_connection
+        )
+
+    def ttse_listening__on_incoming_connection(self, conn, addr):
+        self.log(f"New slave connected from {addr}")
+        ttSyncSession(connection=conn, address=addr)
+
+    def ttse__on_finished(self):
+        if self.server_socket:
+            self.selector_handler.unregister(sock=self.server_socket)
+            self.server_socket.close()
+
+
+class ttSyncSession(TcpDictSocketHandler):
+    """
+    A dedicated 1-on-1 session Tonic. Inherits from TcpDictSocketHandler
+    to automatically handle TCP fragmentation and dictionary serialization.
+    """
+
+    def __init__(self, connection, address, **kwargs):
+        super().__init__(as_client=True, host='dummy', port=0, **kwargs)
+        self.comm_socket = connection
+        self.comm_addr = address
+        self.compressor = PathCompressor()
+        # Connect directly to the singleton instance
+        self.store = ttStore(name='store')
+
+    def ttse__on_start(self):
+        self.selector_handler.register(self.comm_socket, self, rd=1)
+        self.to_state('connected')
+
+    def ttse__on_socket_data(self, data):
+        action = data.get('action')
+
+        if action == 'subscribe':
+            self.ttsc__register_subscriptions(data.get('paths', []))
+        elif action == 'update':
+            self.ttsc__process_incoming_updates(data.get('data', []))
+
+    def ttsc__register_subscriptions(self, paths):
+        if not self.store:
+            return
+
+        for path in paths:
+            self.store.subscribe(
+                path=path,
+                callback=self.ttse__on_store_update,
+                recursive=True,
+                ignore_source="net_sync",
+                owner=self
+            )
+
+            initial_items = self.store.at(path).dump()
+            if initial_items:
+                self.ttsc__send_initial_dump(path, initial_items)
+
+    def ttsc__send_initial_dump(self, base_path, items):
+        update_data = []
+        for relative_path, value in items:
+            full_path = f"{base_path}/{relative_path}".strip("/") if relative_path else base_path
+            path_id, is_new = self.compressor.get_or_create_id(full_path)
+
+            item_data = {'id': path_id, 'v': value}
+            if is_new:
+                item_data['p'] = full_path
+            update_data.append(item_data)
+
+        if update_data:
+            self.ttsc_connected__send_data({'action': 'update', 'data': update_data})
+
+    def ttse__on_store_update(self, events):
+        batched_updates = {path: new_val for path, new_val, old_val, source in events}
+
+        update_data = []
+        for path, value in batched_updates.items():
+            path_id, is_new = self.compressor.get_or_create_id(path)
+            item_data = {'id': path_id, 'v': value}
+            if is_new:
+                item_data['p'] = path
+            update_data.append(item_data)
+
+        if update_data:
+            self.ttsc_connected__send_data({'action': 'update', 'data': update_data})
+
+    def ttsc__process_incoming_updates(self, updates):
+        if not self.store:
+            return
+
+        with self.store.group(source_id="net_sync"):
+            for item in updates:
+                path_id = item.get('id')
+                value = item.get('v')
+
+                if 'p' in item:
+                    self.compressor.register_path(path_id, item['p'])
+
+                path = self.compressor.get_path(path_id)
+                if path:
+                    if isinstance(value, dict) and '$link' in value:
+                        target = value['$link']
+                        bubbles = value.get('bubble_events', False)
+                        self.store.at(path).link_to(target, bubble_events=bubbles)
+                    else:
+                        self.store.set(path, value)
+                        
+```
+
+## `File: TaskTonic\ttTonicStore\ttSyncStore\ttSyncSlave.py`
+```python
+from TaskTonic import ttLog
+from TaskTonic.ttTonicStore.ttNetworking import TcpDictSocketHandler
+from TaskTonic.ttTonicStore import ttStore
+from .ttPathCompressor import PathCompressor
+
+
+class ttSyncSlave(TcpDictSocketHandler):
+    """
+    The client-side Tonic that connects to the ttSyncMaster.
+    It drives the synchronization by subscribing to specific paths and pushing
+    local mutations back to the Master.
+    """
+
+    def __init__(self, host='127.0.0.1', port=5555, **kwargs):
+        super().__init__(as_client=True, host=host, port=port, **kwargs)
+        self.compressor = PathCompressor()
+        # Connect directly to the singleton instance
+        self.store = ttStore(name='store')
+        self.pending_subscriptions = []
+
+    def ttse_connected__on_enter(self):
+        super().ttse_connected__on_enter()
+        self.log(f"Connected to Master at {self.host}:{self.port}")
+
+        if self.pending_subscriptions:
+            self.subscribe_to_paths(self.pending_subscriptions)
+            self.pending_subscriptions.clear()
+
+    def ttse_disconnected__on_enter(self):
+        super().ttse_disconnected__on_enter()
+        self.log("Disconnected from Master. Clearing path compression tables.")
+        self.compressor.clear()
+
+    def subscribe_to_paths(self, paths):
+        if self.state != 'connected':
+            self.pending_subscriptions.extend(paths)
+            return
+
+        self.ttsc_connected__send_data({'action': 'subscribe', 'paths': paths})
+
+        if not self.store:
+            return
+
+        for path in paths:
+            self.store.subscribe(
+                path=path,
+                callback=self.ttse__on_local_store_update,
+                recursive=True,
+                ignore_source="net_sync",
+                owner=self
+            )
+
+    def ttse__on_socket_data(self, data):
+        action = data.get('action')
+
+        if action == 'update':
+            self.ttsc__process_incoming_updates(data.get('data', []))
+
+    def ttsc__process_incoming_updates(self, updates):
+        if not self.store:
+            return
+
+        with self.store.group(source_id="net_sync"):
+            for item in updates:
+                path_id = item.get('id')
+                value = item.get('v')
+
+                if 'p' in item:
+                    self.compressor.register_path(path_id, item['p'])
+
+                path = self.compressor.get_path(path_id)
+
+                if path:
+                    if isinstance(value, dict) and '$link' in value:
+                        target = value['$link']
+                        bubbles = value.get('bubble_events', False)
+                        self.store.at(path).link_to(target, bubble_events=bubbles)
+                    else:
+                        self.store.set(path, value)
+
+    def ttse__on_local_store_update(self, events):
+        batched_updates = {path: new_val for path, new_val, old_val, source in events}
+        update_data = []
+
+        for path, value in batched_updates.items():
+            path_id, is_new = self.compressor.get_or_create_id(path)
+            item_data = {'id': path_id, 'v': value}
+
+            if is_new:
+                item_data['p'] = path
+
+            update_data.append(item_data)
+
+        if update_data:
+            self.ttsc_connected__send_data({'action': 'update', 'data': update_data})
+
+            
 ```
 
 ## `File: examples\main.py`
@@ -5376,7 +6787,7 @@ from TaskTonic import *
 import json
 
 
-class E(ttLiquid):
+class L(ttLiquid):
     pass
 
 class T(ttTonic):
@@ -5536,6 +6947,8 @@ dut.ttsc__start_timer()
 
 distiller.stat_print(distiller.sparkle( timeout=5, till_state_in='wait_on_timer'), dut.id)
 distiller.stat_print(distiller.sparkle( timeout=5, till_sparkle_in='ttse__on_timer'), dut.id)
+
+dut.finish()
 distiller.stat_print(distiller.sparkle( timeout=3))
 
 print('finishing')
@@ -5720,7 +7133,7 @@ class SocketHandler(ttTonic):
 
         from TaskTonic import ttLedger
         l = ttLedger()
-        srv = l.get_service_essence('selector_handling_service')
+        srv = l.get_service_by_name('selector_handling_service')
         if not srv:
             srv = SelectorHandler(log=ttLog.QUIET)
 
@@ -6232,7 +7645,7 @@ class HelloWorld(ttTonic):
 class myApp(ttFormula):
     def creating_formula(self):
         return (
-            ('tasktonic/log/to', 'ip'),
+            ('tasktonic/log/to', 'screen'),
             ('tasktonic/log/default', ttLog.FULL),
         )
 
@@ -6242,7 +7655,9 @@ class myApp(ttFormula):
 
 if __name__ == '__main__':
     app = myApp()
+    print('DONE')
     print((app.ledger.sdump()))
+
 
 
 ```
@@ -6352,7 +7767,7 @@ class App(ttFormula):
     def creating_formula(self):
         return (
             ('tasktonic/project/name', 'TEST PROJECT'),
-            ('tasktonic/log/to', 'screen'),
+            ('tasktonic/log/to', 'off'),
             ('tasktonic/log/default', ttLog.FULL),
         )
 
@@ -6367,7 +7782,7 @@ app = App()
 distiller = app.main
 dut = app.dut
 
-distiller.stat_print(distiller.sparkle(timeout=5, contract={'probes': ['tonics_sparkling', 'infusions', 'finishing']}))
+distiller.stat_print(distiller.sparkle(timeout=5, contract={'probes': ['tonics_sparkling', 'infusions', 'life_cycle']}))
 print(ttLedger().sdump())
 
 ```
@@ -6803,7 +8218,7 @@ class WizTestFormula(ttFormula):
             ('tasktonic/project/name', 'WiZ UDP Test'),
             # ('tasktonic/log/to', 'screen'),
 
-            ('tasktonic/log/to', 'ip'),
+            ('tasktonic/log/to', 'screen'),
             ('tasktonic/log/to/target', 'localhost:1767'),
 
             ('tasktonic/log/default', ttLog.FULL),
@@ -6998,7 +8413,7 @@ if __name__ == "__main__":
 
 ## `File: examples\networking_tcp_echo.py`
 ```python
-from TaskTonic import ttTonic, ttFormula, ttTimerRepeat, ttTimerSingleShot
+from TaskTonic import ttTonic, ttFormula, ttTimerRepeat, ttTimerSingleShot, ttLog
 from TaskTonic.ttTonicStore.ttNetworking import TcpStrSocketHandler
 import time
 
@@ -7085,7 +8500,7 @@ class ChatServer(ttTonic):
 class NetworkApp(ttFormula):
     def creating_formula(self):
         return (
-            ('tasktonic/log/to', 'screen'),
+            ('tasktonic/log/to', 'ip'),
             ('tasktonic/log/default', 'full'),
         )
 
@@ -7414,6 +8829,7 @@ class ToggleGreetingWidget(ttPysideWidget):
 
     # --- STATE: IDLE ---
     def ttse_world__on_enter(self):
+        self.log('Set text to Hello World')
         self.lbl_text.setText("Hello World")
 
     def ttqt_world__btn_toggle__clicked(self):
@@ -7421,6 +8837,7 @@ class ToggleGreetingWidget(ttPysideWidget):
 
     # --- STATE: GREET ---
     def ttse_tasktonic__on_enter(self):
+        self.log('Set text to Hello TaskTonic')
         self.lbl_text.setText("Hello TaskTonic")
 
     def ttqt_tasktonic__btn_toggle__clicked(self):
@@ -7445,8 +8862,8 @@ class HelloPySideFormula(ttFormula):
 
     def creating_formula(self):
         return {
-            'tasktonic/log/to': 'ip',
-            'tasktonic/log/default': 'full',
+            'tasktonic/log/to': 'screen',
+            'tasktonic/log/default': ttLog.FULL,
         }
 
     def creating_main_catalyst(self):
@@ -7458,6 +8875,841 @@ class HelloPySideFormula(ttFormula):
 
 if __name__ == "__main__":
     HelloPySideFormula()
+```
+
+## `File: examples\networking_tcp_server_multi_client.py`
+```python
+import random
+from TaskTonic import ttTonic, ttFormula, ttLog, ttTimerRepeat, ttTimerSingleShot
+from TaskTonic.ttTonicStore.ttNetworking import TcpServer, TcpStrSocketHandler
+from TaskTonic.ttTonicStore import ttDistiller, ttDistillerFormula
+
+
+
+class ServerSession(ttTonic):
+    """
+    Handles an individual client connection.
+    """
+
+    def ttse__on_start(self):
+        self.log("Session started. Binding to server queue...")
+        # Attach to the existing server. The server will pair this handler
+        # with the next incoming connection in its queue automatically.
+        self.net = TcpStrSocketHandler(use_server='MyDemoServer')
+
+    def ttse__on_socket_data(self, data):
+        self.net.ttsc__send_data(f"Pong: {data}")
+
+    def ttse__on_socket_finished(self):
+        self.log("Client disconnected. Cleaning up session.")
+        self.finish()
+
+
+class ServerManager(ttTonic):
+    """
+    Manages the main server socket and spawns sessions for incoming clients.
+    Also handles the 1-minute hard stop.
+    """
+
+    def ttse__on_start(self):
+        self.log("Starting Server Manager...")
+
+        # Start the TCP server and bind new connections to our local sparkle
+        self.server = TcpServer(
+            port=8888,
+            max_clients=20,
+            name='MyDemoServer',
+            on_new_sparkle=self.ttsc__handle_new_connection
+        )
+
+        # Set the 60-second absolute deadline
+        ttTimerSingleShot(seconds=20.0, name='tm_shutdown')
+
+    def ttsc__handle_new_connection(self, addr):
+        self.log(f"Manager received new connection from {addr}. Spawning session.")
+        ServerSession()
+
+    def ttse__on_tm_shutdown(self, info):
+        self.log("Timeout reached. Shutting down entire demo.")
+        self.log(self.ledger.sdump())
+        self.finish()
+
+
+class DemoClient(ttTonic):
+    """
+    A client that connects, ping-pongs, and drops off randomly.
+    """
+
+    def __init__(self, client_id, **kwargs):
+        super().__init__(**kwargs)
+        self.client_id = client_id
+        self.ping_count = 0
+
+    def ttse__on_start(self):
+        self.log(f"Client {self.client_id} starting...")
+        self.net = TcpStrSocketHandler(as_client=True, host='127.0.0.1', port=8888)
+
+    def ttse__on_socket_connected(self, addr):
+        self.log(f"Client {self.client_id} connected successfully.")
+        self.to_state('active')
+
+    def ttse_active__on_enter(self):
+        # Ping the server every 1 second
+        self.ping_tmr = ttTimerRepeat(seconds=1.0, name='tm_ping', sparkle_back=self.ttsc__ping)
+
+        # Calculate random disconnect time between 5 and 15 seconds
+        delay = random.uniform(5.0, 15.0)
+        self.log(f"Client {self.client_id} will disconnect in {delay:.1f} seconds.")
+
+        ttTimerSingleShot(seconds=delay, name='tm_disconnect', sparkle_back=self.ttsc__disconnect)
+
+    def ttsc_active__ping(self, info):
+        self.ping_count += 1
+        self.net.ttsc__send_data(f"Ping {self.ping_count}")
+
+    def ttse_active__on_socket_data(self, data):
+        self.log(f"Client {self.client_id} received: {data}")
+
+    def ttsc_active__disconnect(self, info):
+        self.log(f"Client {self.client_id} execution time reached. Disconnecting.")
+        self.ping_tmr.finish()
+
+        # Calling finish on the network handler gracefully closes the socket
+        self.net.ttsc__finish()
+        self.finish()
+
+    def ttse__on_socket_finished(self):
+        self.finish()
+
+
+class StressTestFormula(ttFormula):
+    def creating_formula(self):
+        return (
+            ('tasktonic/project/name', '10 Client Stress Test'),
+            ('tasktonic/log/to', 'screen'),
+            ('tasktonic/log/default', ttLog.FULL),
+        )
+
+    def creating_starting_tonics(self):
+        ServerManager(name="Manager")
+
+        # Queue 10 clients. When the catalyst starts the loop,
+        # they will instantly fire 10 simultaneous connection requests to the OS.
+        for i in range(1):
+            DemoClient(client_id=i + 1, name=f"Client_{i + 1}")
+
+class DistStressTestFormula(StressTestFormula, ttDistillerFormula):
+    pass
+
+
+if __name__ == "__main__":
+    _std_app = False
+
+    if _std_app:
+        app = StressTestFormula()
+
+        print(f"After app ledger dump -> {app.ledger.sdump()}")
+
+    else:
+        app = DistStressTestFormula()
+        distiller = app.ledger.get_tonic_by_name('tt_main_catalyst')
+
+        trace = distiller.sparkle(contract = {
+            'timeout': 100,
+        })
+
+        # Initialize the Markdown Report
+        distiller.md_create(title="Networking tcp server multi client")
+
+        distiller.md_add_txt("## Single run to finish")
+        distiller.md_add_txt("Start app and run to the end. Watch trace for output."
+                             "Only main catalyst is distilled. Network catalyst is not.")
+
+
+        distiller.md_add_mermaid_flow(trace)
+        distiller.md_add_trace_table(trace)
+        distiller.md_add_probe_history(trace)
+
+        print(distiller.md_get_output())
+        print()
+        print(' ----->>>> Copy app output and paste in markdown editor or https://markdownlivepreview.com/')
+
+        distiller.teardown_test_environment()
+
+```
+
+## `File: examples\life_cycle_demo.py`
+```python
+from TaskTonic import *
+from TaskTonic.ttTonicStore import ttDistiller
+from pprint import pprint
+
+def static_liquid_demo():
+    class MyInfusion(ttLiquid):
+
+        def __init__(self, *args, name=None, log_mode=None, **kwargs):
+            super().__init__(*args, name=name, log_mode=log_mode, **kwargs)
+            self.test = 1234
+
+    class MyBase(ttLiquid):
+        _tt_base_liquid = True
+        def __init__(self, *args, name=None, log_mode=None, **kwargs):
+            super().__init__(*args, name=name, log_mode=log_mode, **kwargs)
+            self.la = MyInfusion()
+            self.lb = MyInfusion()
+
+
+    def check(obj, attribute_name=''):
+        try:
+            # We evaluate the attribute dynamically inside the try-block
+            return getattr(obj, attribute_name)
+        except AttributeError as error_message:
+            return -99
+
+    ledger = ttLedger()
+    b = MyBase()
+    print(ledger.sdump())
+    assert ledger.sdump().startswith( \
+        "Ledger dump\n"\
+        " - 00[00.MyBase] <MyBase>\n"\
+        " |  - 01[01.MyInfusion] <MyInfusion>\n"\
+        " |  - 02[02.MyInfusion] <MyInfusion>\n"
+    )
+    assert check(b, 'id') == 0
+    assert check(b.la, 'id') == 1
+    assert check(b.la, 'test') == 1234
+    assert check(b.lb, 'id') == 2
+    assert len(check(b, 'infusions')) == 2
+
+    b.la.finish()
+    print(ledger.sdump())
+    assert ledger.sdump().startswith( \
+        "Ledger dump\n"\
+        " - 00[00.MyBase] <MyBase>\n"\
+        " |  - 02[02.MyInfusion] <MyInfusion>\n"
+    )
+
+    assert check(b.la, 'test') != -99, 'No cleanup yet, test accesable'
+    while ledger.cleanup_pending():
+        ledger.do_cleanup()
+    print(ledger.sdump())
+
+    assert check(b, 'id') == 0
+    assert check(b.la, 'id') == -1
+    assert check(b.la, 'test') == -99
+    assert check(b.lb, 'id') == 2
+    assert len(check(b, 'infusions')) == 1
+
+    b.finish()
+    print(ledger.sdump())
+    assert ledger.sdump().startswith( \
+           "Ledger dump\n"
+    )
+
+    assert check(b, 'la') != -99
+    while ledger.cleanup_pending():
+        ledger.do_cleanup()
+    print(ledger.sdump())
+
+    assert check(b, 'id') == -1
+    assert check(b, 'la') == -99
+    assert check(b, 'infusions') == -99
+
+    # reset ledger!!
+    ledger._instance = None
+    ledger._singleton_init_done = False
+
+
+
+
+
+
+static_liquid_demo()
+```
+
+## `File: examples\demo_life_cycle.py`
+```python
+from TaskTonic import *
+from TaskTonic.ttTonicStore import ttDistiller, ttDistillerFormula
+import json, time
+
+
+# empty infusion class ---------------------------------------------
+class INF(ttTonic):
+    pass
+
+# test 1: tonic hierarchy create and finish -------------------------
+class INFAA(ttTonic):
+    def __init__(self,  **kwargs):
+        super().__init__(**kwargs)
+        self.a = INF()
+        self.b = None
+
+    def ttse__on_start(self):
+        self.to_state('dummy')
+        self.b = INF()
+
+    def ttse_dummy__on_enter(self):
+        pass
+
+class DUTA(ttTonic):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.a = INFAA()
+        self.b = None
+
+    def ttse__on_start(self):
+        self.b = INFAA()
+        self.tts__break()
+
+    def tts__break(self):
+        pass
+
+    def ttsc__stop(self):
+        self.finish()
+
+# test 2: tonic delayed finish -----------------------------------------
+class INFB(ttTonic):
+    def __init__(self,  **kwargs):
+        super().__init__(**kwargs)
+
+    def ttse__on_start(self):
+        pass
+
+    def ttse__on_start_finishing(self, calling_tonic):
+        # intercept start finish, store the calling tonic and delay finish (now simple timout)
+        self.stored_calling_tonic = calling_tonic
+        ttTimerSingleShot(.2, name='tm_timout')
+        self.base.ttse__on_message('Delaying finish...')
+
+    def ttse__on_tm_timout(self, _=None):
+        self.base.ttse__on_message('Resuming finish...')
+        super().ttse__on_start_finishing(self.stored_calling_tonic)
+
+
+class DUTB(ttTonic):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.a = INFB()
+        self.b = INF() # add also a normal tonic
+
+    def ttse__on_start(self):
+        self.tts__break()
+
+    def ttse__on_message(self, message):
+        self.log(message)
+
+    def tts__break(self):
+        pass
+
+    def ttsc__stop(self):
+        self.finish()
+
+# TEST 3: Service Tonic Finish -----------------------------------------
+class SRV(ttTonic):
+    _tt_is_service = "DUT_SERVICE"
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.a = INF()
+
+class INFC(ttTonic):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+    def ttse__on_start(self):
+        self.s = SRV()
+
+class DUTC(ttTonic):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.s = None
+
+    def ttse__on_start(self):
+        self.s = SRV()
+        self.a = INFC()
+        self.b = INFC()
+
+        self.ttsc__break()
+
+    def ttsc__break(self):
+        pass
+
+
+
+class TestApp(ttDistillerFormula):
+
+    def __init__(self, selected_test=1):
+        self.selected_test = selected_test
+        super().__init__()
+
+    def creating_formula(self):
+        return {
+            'tasktonic/log/to': 'off',
+            'tasktonic/log/default': 'full',
+        }
+
+    def creating_main_catalyst(self):
+        self.dist = super().creating_main_catalyst()
+        return self.dist
+
+    def creating_starting_tonics(self):
+        test = self.selected_test
+
+        if test == 1:
+            self.dut = DUTA( name='Test 1')
+
+        elif test == 2:
+            self.dut = DUTB( name='Test 2')
+
+        elif test == 3:
+            self.dut = DUTC( name='Test 3')
+
+
+if __name__ == '__main__':
+    app = TestApp(1)
+    distiller = app.dist
+    dut = app.dut
+
+    # Initialize the Markdown Report
+    distiller.md_create(title="DEMO LIFE CYCLE REPORT")
+    distiller.md_add_txt("## TEST 1: Tonic hierarchy create and finish")
+
+    # Initial setup details
+    distiller.md_add_txt(f"**Available Sparkles on DUT:** `{dut.sparkles}`")
+    distiller.md_add_txt("Formula setup is done, no sparkles executed yet")
+    distiller.md_add_ledger()
+
+    # Execute Creation Cycle
+    distiller.md_add_txt("## 1. Creation Cycle")
+    status_creation = distiller.sparkle(contract={
+        'timeout': 1.0,
+        # 'probes': ['life_cycle'],
+        'stop_match_count': 'all',
+        'tonics': {
+            'Test 1': {
+                'till_sparkle_in': ['tts__break'],
+                'probes': ['life_cycle'],
+            },
+            '03.INFAB': {
+                'till_sparkle_in': ['ttse__on_start'],
+            },
+        }
+    })
+
+    # Process Creation Cycle Results into MD
+    distiller.md_add_mermaid_flow(status_creation)
+    distiller.md_add_trace_table(status_creation)
+    distiller.md_add_contract_details(status_creation)
+    distiller.md_add_probe_history(status_creation)
+
+    distiller.md_add_txt("### Intermediate Ledger Dump")
+    distiller.md_add_ledger()
+
+    # Execute Finish Cycle
+    distiller.md_add_txt("## 2. Finish Cycle")
+    dut.finish()
+
+    status_finish = distiller.sparkle(contract={
+        'timeout': 1.0,
+        'probes': ['life_cycle'],
+    })
+
+    # Process Finish Cycle Results into MD
+    distiller.md_add_mermaid_flow(status_finish)
+    distiller.md_add_trace_table(status_finish)
+    distiller.md_add_performance_top(status_finish, top_n=3)
+    distiller.md_add_probe_history(status_finish)
+
+    distiller.md_add_txt("### Final Ledger Dump")
+    distiller.md_add_ledger()
+
+    print(distiller.md_get_output())
+
+    distiller.teardown_test_environment()
+
+    # TEST 2 -------------------------------------------------------------------------------------------
+
+    app = TestApp(2)
+    distiller = app.dist
+    dut = app.dut
+
+    # Initialize the Markdown Report
+    distiller.md_create(title="")
+    distiller.md_add_txt("## TEST 2: Tonic delayed finish")
+
+    distiller.md_add_txt("### Initial Ledger Dump\nFormula setup is done, no sparkles executed yet")
+    distiller.md_add_ledger()
+
+    # Execute Creation Cycle
+    distiller.md_add_txt("## 1. Creation Cycle")
+    status_creation = distiller.sparkle(contract={
+        'timeout': 1.0,
+        'probes': ['life_cycle'],
+        'stop_match_count': 'all',
+        'tonics': {
+            'Test 2': {
+                'till_sparkle_in': ['tts__break'],
+            },
+            '03.INFAB': {
+                'till_sparkle_in': ['ttse__on_start'],
+            },
+        }
+    })
+
+    # Process Creation Cycle Results into MD
+    distiller.md_add_mermaid_flow(status_creation)
+    distiller.md_add_trace_table(status_creation)
+    distiller.md_add_contract_details(status_creation)
+
+    distiller.md_add_txt("### Intermediate Ledger Dump")
+    distiller.md_add_ledger()
+
+    # Execute Finish Cycle
+    distiller.md_add_txt("## 2. Finish Cycle")
+    dut.finish()
+
+    status_finish = distiller.sparkle(contract={
+        'timeout': 1.0,
+        'probes': ['life_cycle'],
+    })
+
+    # Process Finish Cycle Results into MD
+    distiller.md_add_mermaid_flow(status_finish)
+    distiller.md_add_trace_table(status_finish)
+
+    distiller.md_add_txt("### Final Ledger Dump")
+    distiller.md_add_ledger()
+
+
+    distiller.teardown_test_environment()
+
+    distiller.md_add_txt("## TEST 3: Tonic delayed finish")
+
+    # Print the compiled Markdown output to the console
+    print(distiller.md_get_output())
+
+    distiller.teardown_test_environment()
+
+    # TEST 3 -------------------------------------------------------------------------------------------
+
+    app = TestApp(3)
+    distiller = app.dist
+    dut = app.dut
+
+    # Initialize the Markdown Report
+    distiller.md_create(title="")
+    distiller.md_add_txt("## TEST 3: Service Tonic Finish")
+
+    distiller.md_add_txt("### Initial Ledger Dump\nFormula setup is done, no sparkles executed yet")
+    distiller.md_add_ledger()
+
+    # Execute Creation Cycle
+    distiller.md_add_txt("## 1. Creation Cycle")
+    status_creation = distiller.sparkle(contract={
+        'timeout': 1.0,
+        'probes': ['life_cycle'],
+        'stop_match_count': 'all',
+        'tonics': {
+            'Test 3': {
+                'till_sparkle_in': ['tts__break'],
+            },
+        }
+    })
+
+    # Process Creation Cycle Results into MD
+    distiller.md_add_mermaid_flow(status_creation)
+    distiller.md_add_trace_table(status_creation)
+    distiller.md_add_contract_details(status_creation)
+
+    distiller.md_add_txt("### Intermediate Ledger Dump")
+    distiller.md_add_ledger()
+
+    # Execute Finish Cycle
+    distiller.md_add_txt("## 2. Finish Cycle")
+
+    dut.a.finish()
+
+    status_finish_a = distiller.sparkle(contract={
+        'timeout': 1.0,
+        'probes': ['life_cycle'],
+        'stop_match_count': 'all',
+        'tonics': {
+            '04.INFC': {
+                'till_sparkle_in': ['tts__break'],
+            },
+        }
+    })
+
+    distiller.md_add_mermaid_flow(status_finish_a)
+    distiller.md_add_ledger()
+
+    dut.finish()
+    status_finish_b = distiller.sparkle(contract={
+        'timeout': 1.0,
+        'probes': ['life_cycle'],
+    })
+
+    # Process Finish Cycle Results into MD
+    distiller.md_add_mermaid_flow(status_finish_b)
+    distiller.md_add_trace_table(status_finish_b)
+
+    distiller.md_add_txt("### Final Ledger Dump")
+    distiller.md_add_ledger()
+
+    # Print the compiled Markdown output to the console
+    print(distiller.md_get_output())
+
+    distiller.teardown_test_environment()
+
+
+    print(' ----->>>> Copy app output and paste in markdown editor or https://markdownlivepreview.com/')
+
+
+
+
+```
+
+## `File: examples\distiller_hello_world.py`
+```python
+from TaskTonic import *
+from TaskTonic.ttTonicStore import ttDistillerFormula
+
+class HelloWorld(ttTonic):
+    def __init__(self, name=None, log_mode=None):
+        super().__init__(name, log_mode)
+        self.step_cnt = 0
+        self.to_state('hello')
+
+    def ttse__on_start(self):
+        ttTimerRepeat(seconds=1.5, name='tm_step')
+
+    def ttse_hello__on_enter(self):
+        self.log('Hello world')
+
+    def ttse_hello__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.to_state('welcome')
+
+    def ttse_welcome__on_enter(self):
+        self.log('Welcome to TaskTonic')
+
+    def ttse_welcome__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.to_state('ending')
+
+    def ttse_ending__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.ttsc__finish()
+
+
+class myApp(ttDistillerFormula):
+    def creating_formula(self):
+        return (
+            ('tasktonic/log/to', 'off'),
+        )
+
+    def creating_main_catalyst(self):
+        self.dist = super().creating_main_catalyst()
+        return self.dist
+
+    def creating_starting_tonics(self):
+        self.dut = HelloWorld(name='dut')
+
+
+if __name__ == '__main__':
+    app = myApp()
+
+    distiller = app.dist
+    dut = app.dut
+
+    # Initialize the Markdown Report
+    distiller.md_create(title="DISTILLER HELLO WORLD")
+
+    distiller.md_add_txt("## Single run to finish")
+    distiller.md_add_txt("Start app and run to the end. Watch trace for output.")
+    distiller.md_add_ledger()
+
+    trc1 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_start'],
+            },
+        }
+    })
+    trc2 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc3 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc4 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc5 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics': {
+            'dut': {
+                'probes': ['step_cnt']
+            },
+        }
+    })
+
+    trace = (
+        ('Initialisation', trc1),
+        ('Run till state is "hello"', trc2),
+        ('Run till state is "welcome"', trc3),
+        ('Run till state is "ending"', trc4),
+        ('Finishing', trc5),
+    )
+
+    # Process Finish Cycle Results into MD
+    distiller.md_add_mermaid_flow(trace)
+    distiller.md_add_trace_table(trace)
+    distiller.md_add_probe_history(trace)
+
+    print(distiller.md_get_output())
+    print()
+    print(' ----->>>> Copy app output and paste in markdown editor or https://markdownlivepreview.com/')
+
+    distiller.teardown_test_environment()
+
+
+
+
+```
+
+## `File: examples\sync_store_demo.py`
+```python
+
+import multiprocessing
+import time
+from TaskTonic import ttTonic, ttLog, ttFormula, ttTimerSingleShot
+from TaskTonic.ttTonicStore import ttStore
+from TaskTonic.ttTonicStore.ttSyncStore import ttSyncMaster, ttSyncSlave
+
+
+class DemoAppTonic(ttTonic):
+    """
+    A simple Demo Tonic that executes the corresponding TaskTonic store
+    operations based on its assigned role.
+    """
+
+    def __init__(self, is_master=False, is_slave=False, **kwargs):
+        super().__init__(**kwargs)
+        self.is_master = is_master
+        self.is_slave = is_slave
+        self.store = ttStore(name='store')
+
+    def ttse__on_start(self):
+        self.log("Demo App started.")
+
+        if not self.store:
+            self.log("Store service not found! Make sure ttStore is loaded.")
+            return
+
+        if self.is_master:
+            self.log("Initializing Master node with base data.")
+            self.store.set('sensors/living_room/temp', 21.5)
+            self.store.set('settings/ui/theme', 'dark')
+
+        if self.is_slave:
+            self.log("Initializing Slave node.")
+            sync_slave = self.ledger.get_service_by_name('sync_slave_service')
+
+            if sync_slave:
+                sync_slave.subscribe_to_paths(["sensors/**", "settings/ui"])
+
+            # DO: Gebruik ttTimerSingleShot voor vertraagde executie zonder te blokkeren.
+            ttTimerSingleShot(seconds=3.0, sparkle_back=self.ttsc__simulate_slave_mutation)
+
+    # LET OP de ttsc__ prefix en het tinfo argument!
+    def ttsc__simulate_slave_mutation(self, tinfo):
+        """
+        Simulates a UI action or sensor read on the Slave updating the store.
+        """
+        if not self.store:
+            return
+
+        self.log("Slave mutating data to test sync back to master...")
+        self.store.set('sensors/living_room/temp', 22.0)
+
+
+class MasterFormula(ttFormula):
+    def creating_formula(self):
+        return (
+            ('tasktonic/log/to', 'screen'),
+            ('tasktonic/log/default', ttLog.FULL),
+        )
+
+    def creating_starting_tonics(self):
+        # Create the standalone singleton
+        ttStore(name='store')
+        ttSyncMaster(host='127.0.0.1', port=5555)
+        DemoAppTonic(is_master=True, name="demo_master")
+
+
+class SlaveFormula(ttFormula):
+    def creating_formula(self):
+        return (
+            ('tasktonic/log/to', 'screen'),
+            ('tasktonic/log/default', ttLog.FULL),
+        )
+
+    def creating_starting_tonics(self):
+        # Create the standalone singleton
+        ttStore(name='store')
+        ttSyncSlave(host='127.0.0.1', port=5555, name='sync_slave_service')
+        DemoAppTonic(is_slave=True, name="demo_slave")
+
+
+def run_master():
+    MasterFormula()
+
+
+def run_slave():
+    SlaveFormula()
+
+
+if __name__ == '__main__':
+    print("Starting TaskTonic Demo Application (Master & Slave processes)...")
+
+    p_master = multiprocessing.Process(target=run_master, name="MasterProcess")
+    p_master.start()
+
+    time.sleep(1.0)
+
+    p_slave = multiprocessing.Process(target=run_slave, name="SlaveProcess")
+    p_slave.start()
+
+    try:
+        p_master.join()
+        p_slave.join()
+    except KeyboardInterrupt:
+        print("\nShutting down processes...")
+        p_master.terminate()
+        p_slave.terminate()
+        p_master.join()
+        p_slave.join()
 ```
 
 ## `File: testing\test_core.py`
@@ -7553,61 +9805,6 @@ def test_parent_child_binding():
     assert parent.id == -1
     assert child.id == -1
 
-#
-# def test_service_singleton():
-#     """Test of een Service echt maar 1x wordt aangemaakt."""
-#     f = CoreFormula()
-#
-#     assert f.ledger.get_service_essence('MySingletonService') is None
-#
-#     # create service from context -1
-#     srv = MockService()
-#
-#     assert f.ledger.get_service_essence('MySingletonService') == srv
-#     assert srv.name == 'MySingletonService'
-#     assert srv.id == 1
-#     assert srv.init_count == 1
-#     assert srv.access_count == 1
-#
-#     # first client, using the service
-#     client_a = LiquidWithService(name='client_a')
-#     first_id = client_a.srv.id
-#     assert srv in client_a.infusions
-#     assert srv.init_count == 1
-#     assert srv.access_count == 2
-#     assert len(srv.service_bases) == 2 # serv is also included
-#
-#     # second client, using the service
-#     client_b = LiquidWithService(name='client_b')
-#     assert srv in client_b.infusions
-#     assert srv.init_count == 1
-#     assert srv.access_count == 3
-#     assert len(srv.service_bases) == 3
-#
-#     # check services
-#     assert client_a.srv is client_b.srv
-#     assert client_b.srv.id == first_id
-#     assert set(srv.service_bases) == {None, client_a, client_b}
-#
-#     # finish essence that uses the service
-#     client_a.finish()
-#     assert set(srv.service_bases) == {None, client_b}
-#     assert client_a.id == -1
-#     assert srv.id == 1 # stil active
-#
-#     # finish essence that uses the service
-#     client_b.finish()
-#     assert set(srv.service_bases) == {None, }
-#     assert client_b.id == -1
-#     assert srv.id == 1  # stil active
-#
-#     # finish service
-#     srv.finish()
-#     assert srv.id == -1  # last base finished -> service finished
-#
-
-
-
 
 
 ```
@@ -7682,8 +9879,8 @@ def reset_ledger():
 # ==============================================================================
 
 class DUT(ttTonic):
-    def __init__(self, name=None, log_mode=None, catalyst=None):
-        super().__init__(name, log_mode, catalyst)
+    def __init__(self, catalyst=None, **kwargs):
+        super().__init__(catalyst=catalyst, **kwargs)
         self.tm = None
         self.cycle_count = 0  # Toegevoegd voor de stop_on_probe test
 
@@ -7791,6 +9988,10 @@ def test_advanced_distiller_contracts():
         }
     })
 
+    print(distiller.stat_print(trace1))
+    print(trace1['contract_details'])
+
+
     assert 'contract_met' in trace1['stop_condition']
     assert trace1['contract_details']['match_count'] == 2
     assert trace1['contract_details']['target_count'] == 2
@@ -7822,8 +10023,6 @@ def test_advanced_distiller_contracts():
     })
 
     assert 'contract_met' in trace2['stop_condition']
-
-    # Omdat Device_Fast een timer van 0.5 had, moet deze klaar zijn
     assert dev_fast.cycle_count == 1
     assert dev_fast.get_current_state_name() == 'finished_cycle'
 
@@ -7846,7 +10045,7 @@ def test_advanced_distiller_contracts():
     # Cleanup
     dev_fast.ttsc__dut_finish()
     dev_slow.ttsc__dut_finish()
-    distiller.finish_distiller()
+    distiller.teardown_test_environment()
 ```
 
 ## `File: testing\test_store.py`
@@ -8995,7 +11194,7 @@ class TestEventRoutingScenarios:
 import pytest
 import threading
 from TaskTonic import ttTonic, ttFormula
-from TaskTonic.ttTonicStore import ttDistiller
+from TaskTonic.ttTonicStore import ttDistiller, ttDistillerFormula
 
 
 # --- Definition of a child Tonic to test infusions ---
@@ -9069,15 +11268,12 @@ class StateMachineTestTonic(ttTonic):
 
 
 # --- Definition of the Test Formula ---
-class TestRecipe(ttFormula):
+class TestRecipe(ttDistillerFormula):
     def creating_formula(self):
         return {
             'tasktonic/log/to': 'off',
             'tasktonic/log/default': 'full',
         }
-
-    def creating_main_catalyst(self):
-        ttDistiller(name='tt_main_catalyst')
 
     def creating_starting_tonics(self):
         StateMachineTestTonic(name="TestDevice")
@@ -9095,7 +11291,7 @@ def setup_distiller():
     yield distiller, dut
 
     # Teardown
-    distiller.finish_distiller()
+    distiller.teardown_test_environment()
 
 
 # --- Test Cases ---
@@ -9190,12 +11386,25 @@ def test_state_bound_sparkles(setup_distiller):
 
 def test_cleanup_infusions_on_finish(setup_distiller):
     distiller, dut = setup_distiller
+    distiller.md_create('test_cleanup_infusions_on_finish')
+    distiller.md_add_ledger()
 
     dut.ttsc__start_up_infusion()
-    distiller.sparkle(timeout=0.5)
+    trace = distiller.sparkle(contract={
+        'timeout': 0.5,
+        'tonics': {
+            '02.MockInfusion':{
+                'probes': ['is_running', 'is_finished'],
+                'stop_on_probe': {'is_running': True}
+            },
+        },
+    })
+
+    assert 'contract_met' in trace['stop_condition']
+    distiller.md_add_mermaid_flow(trace)
+    distiller.md_add_ledger()
 
     child_tonic = distiller.ledger.get_tonic_by_name('02.MockInfusion')
-
     assert child_tonic is not None
 
     if not child_tonic.is_running:
@@ -9205,7 +11414,19 @@ def test_cleanup_infusions_on_finish(setup_distiller):
     dut.ttsc__dut_finish()
 
     # Wait until the catalyst runs out of things to do or the DUT finishes
-    distiller.sparkle(timeout=1.0)
+    trace = distiller.sparkle(contract={
+        'timeout': 0.5,
+        'tonics': {
+            '02.MockInfusion': {
+                'probes': ['is_running', 'is_finished'],
+            },
+        },
+    })
+
+    distiller.md_add_mermaid_flow(trace)
+    distiller.md_add_ledger()
+
+    print(distiller.md_get_output())
 
     if not child_tonic.is_finished:
         pytest.fail("Child infusion was not finished when the parent finished.")
@@ -9236,7 +11457,7 @@ class DummySocketTonic(ttTonic):
         from TaskTonic import ttLedger
         ledger = ttLedger()
 
-        self.selector = ledger.get_service_essence('selector_handling_service')
+        self.selector = ledger.get_service_by_name('selector_handling_service')
         if not self.selector:
             self.selector = SelectorService()
 
@@ -9615,6 +11836,80 @@ def test_http_webhook_flow():
 
     dist.teardown_test_environment()
 
+```
+
+## `File: testing\test_ttSyncStore_ttPathCompressor.py`
+```python
+import pytest
+from TaskTonic.ttTonicStore.ttSyncStore.ttPathCompressor import PathCompressor
+
+
+@pytest.fixture
+def compressor():
+    """
+    Provides a fresh, empty PathCompressor instance for each test.
+    """
+    return PathCompressor()
+
+
+def test_initial_state(compressor):
+    assert compressor.next_id == 1
+    assert len(compressor.path_to_id) == 0
+    assert len(compressor.id_to_path) == 0
+
+
+def test_get_or_create_id_new_path(compressor):
+    path = "sensors/living_room/temp"
+    path_id, is_new = compressor.get_or_create_id(path)
+
+    assert path_id == 1
+    assert is_new is True
+    assert compressor.get_path(1) == path
+    assert compressor.next_id == 2
+
+
+def test_get_or_create_id_existing_path(compressor):
+    path = "sensors/living_room/temp"
+
+    # First request
+    compressor.get_or_create_id(path)
+
+    # Second request should return the exact same ID and flag is_new as False
+    path_id, is_new = compressor.get_or_create_id(path)
+
+    assert path_id == 1
+    assert is_new is False
+    assert compressor.next_id == 2  # next_id should not increment on existing paths
+
+
+def test_register_path(compressor):
+    # Simulating a receiver (Slave) getting a new path definition from the sender (Master)
+    received_id = 5
+    received_path = "settings/ui/color"
+
+    compressor.register_path(received_id, received_path)
+
+    assert compressor.get_path(5) == received_path
+
+    # Crucial: Ensure the internal ID generator jumps ahead to avoid future collisions
+    # if this node ever needs to generate its own IDs.
+    assert compressor.next_id == 6
+
+
+def test_clear_state(compressor):
+    compressor.get_or_create_id("temp/path/1")
+    compressor.get_or_create_id("temp/path/2")
+
+    assert compressor.next_id == 3
+    assert len(compressor.path_to_id) == 2
+
+    # Simulate a connection drop
+    compressor.clear()
+
+    assert compressor.next_id == 1
+    assert len(compressor.path_to_id) == 0
+    assert len(compressor.id_to_path) == 0
+    assert compressor.get_path(1) is None
 ```
 
 ## `File: docs\documentation.md`
@@ -10002,7 +12297,459 @@ The future UI layer allows developers to draw beautiful, responsive dashboards u
 | **HTTP** | Shelly controls & webhooks | Short-lived TCP per request | Medium | Low |
 | **HTTPS** | Encrypted webhooks / external APIs | Secure TCP with TLS handshake | High | High (Certificates) |
 | **MQTT** | Unified Shelly / Broker fabric | Single permanent TCP connection | Lowest | Low (via library) |
-| **WebSockets**| Real-time SVG UI syncing | Single persistent HTTP Upgrade | Low | Medium |## `File: docs\CoreConcepts\10 - TaskTonic  - The introduction.md`
+| **WebSockets**| Real-time SVG UI syncing | Single persistent HTTP Upgrade | Low | Medium |## `File: docs\_In the future (or not)\finish sequence diagram.md`
+
+```mermaid
+sequenceDiagram
+title: Standard finish sequence for a Tonic
+
+    participant B as Base Tonic
+    participant T as Tonic
+    participant I as Tonic Infusion
+    participant L as Ledger
+    participant C as Catalyst
+    
+    B->>T: finish()
+    T->>T: ttsc__finish()
+    activate T
+        note over T: ttsc__finish()<br>if normal finish:<br>set life_cycle to FNS_MUST
+        note over T: Alter sparkle execution:<br>only accept sparkles from infusions<br>and system spakles
+        T->>T: ttse__on_start_finishing(caller)
+    deactivate T
+    activate T
+    note over T: ttse__on_start_finishing(caller)<br>--user can prospone finishing with own implementatie--<br>finish all infusions
+    rect rgb(72, 143, 156)
+        note over T,L: not executed when no infusions present<br>or executed for every infusion
+        T->>+I: finish()
+        deactivate T
+        I->>I: ttsc__finish()
+        I->>I: ttse__on_start_finishing()
+        note over I: finish infusions if any
+        I->>I: _ttss__complete(self)
+        I->>I: _ttss__on_completion(self)
+        I-->>+T: _ttss__on_infusion_completed
+        I->>-L: unregister()
+    end
+
+        T->>-T: _ttss__complete()
+
+    
+    activate T
+        note over T: _ttss__complete:<br> stop statemachine<br>
+        T->>T: ttse__on_finished()
+        T->>T: _ttss__on_completion()
+        T->>B: _ttss__on_infusion_completed(self)
+        T->>C: _ttss__remove_tonic_from_catalyst(self.id)
+        T->>T: _ttss__on_completion()
+    deactivate T
+    activate T
+        T->>L: unregister()
+        note over T:id=-1<br>life_cycle=COMPLETED<br>deactivate callables<br>get ready for garbage collection
+    deactivate T
+```
+
+
+
+``` mermaid
+sequenceDiagram
+participant A as Systeem A
+participant B as Systeem B
+
+rect rgb(194, 240, 242)
+    Note right of A: Fase 1 (Licht)
+    A->>B: Start proces
+end
+
+rect rgb(124, 196, 204)
+    Note right of A: Fase 2 (Medium-licht)
+    B-->>A: Bevestiging
+end
+
+rect rgb(72, 143, 156)
+    Note right of A: Fase 3 (Medium-donker)
+    A->>B: Data overdracht
+end
+
+rect rgb(17, 33, 41)
+    Note right of A: Fase 4 (Donker - let op tekstkleur!)
+    B-->>A: Voltooid
+end
+```
+```mermaid
+sequenceDiagram
+    autonumber
+    
+    participant App as TestApp
+    participant C as 00 [Catalyst]
+    participant T1 as 01 [TonicUnderTest]
+    participant I2 as 02 [02.INF]
+    participant I3 as 03 [03.INF]
+    participant I4 as 04 [04.INF]
+    participant I5 as 05 [05.INF]
+
+    %% --- CREATIE FASE ---
+    rect rgb(40, 50, 60)
+        Note over App, I5: FASE 1: OPBOUW (Creation Cycle)
+        App->>C: Start tt_main_catalyst
+        App->>T1: Start TonicUnderTest
+        
+        Note over T1: Tijdens __init__ van 01
+        T1->>I2: Creëert 02.INF (inf_in_init)
+        
+        Note over T1: Tijdens ttse__on_start van 01
+        T1->>I3: Creëert 03.INF (inf_in_start)
+        
+        Note over I3: Tijdens __init__ van 03
+        I3->>I4: Creëert 04.INF (inf_in_init)
+        
+        Note over I3: Tijdens ttse__on_start van 03
+        I3->>I5: Creëert 05.INF (inf_in_start)
+    end
+
+    %% --- TOP DOWN CASCADE ---
+    rect rgb(60, 60, 60)
+        Note over App, I5: FASE 2: TOP-DOWN AFBOUW (Finish Cascade)
+        App->>T1: dut.finish()
+        T1->>T1: Status: FNS_WAIT_FOR_DEPENDING
+        T1->>I2: finish()
+        T1->>I3: finish()
+        
+        I3->>I3: Status: FNS_WAIT_FOR_DEPENDING
+        I3->>I4: finish()
+        I3->>I5: finish()
+    end
+
+    %% --- BOTTOM UP COMPLETION ---
+    rect rgb(50, 70, 80)
+        Note over App, I5: FASE 3: BOTTOM-UP VOLTOOIING (Completion Cascade)
+        
+        %% Onafhankelijke bladeren sluiten af
+        I2->>I2: Voltooid
+        I2-->>T1: _ttss__on_infusion_completed(02)
+        
+        I4->>I4: Voltooid
+        I4-->>I3: _ttss__on_infusion_completed(04)
+        
+        I5->>I5: Voltooid
+        I5-->>I3: _ttss__on_infusion_completed(05)
+        
+        %% Knooppunt 03 sluit af
+        Note over I3: 03 is nu leeg en kan afronden
+        I3->>I3: Voltooid
+        I3-->>T1: _ttss__on_infusion_completed(03)
+        
+        %% Hoofdknooppunt sluit af
+        Note over T1: 01 is nu leeg en kan afronden
+        T1->>T1: Voltooid
+        T1-->>C: _ttss__remove_tonic_from_catalyst(01)
+    end
+    
+    %% --- FINAL RESOLUTION ---
+    rect rgb(50, 80, 50)
+        Note over App, I5: FASE 4: SYSTEEM AFSLUITING
+        Note over C: Catalyst herkent dat hij leeg is
+        C->>C: ttsc__finish() & complete()
+    end
+```## `File: docs\_In the future (or not)\distiller_output_sample.md`
+"G:\Mijn Drive\python projects\TaskTonic\.venv\Scripts\python.exe" "G:\Mijn Drive\python projects\TaskTonic\examples\demo_life_cycle.py" 
+Tonic 2 has been removed from Catalyst. (left [1, 4, 3, 5])
+Tonic 4 has been removed from Catalyst. (left [1, 3, 5])
+Tonic 5 has been removed from Catalyst. (left [1, 3])
+Tonic 3 has been removed from Catalyst. (left [1])
+Tonic 1 has been removed from Catalyst. (left [])
+Catalyst[tt_main_catalyst] completed
+# DEMO LIFE CYCLE REPORT
+
+**Available Sparkles on DUT:** `['_ttss__complete', '_ttss__on_completion', '_ttss__on_service_base_removed', '_ttss__on_start', '_ttss__remove_service_base', 'ttsc__finish', 'ttsc__stop', 'ttsc__to_state', 'ttse__on_enter', 'ttse__on_exit', 'ttse__on_finished', 'ttse__on_remove_service_base', 'ttse__on_start', 'ttse__on_start_finishing']`
+
+### Initial Ledger Dump
+
+### Ledger Dump
+```text
+Ledger dump
+ - 00[tt_main_catalyst] <ttDistiller> catalyzing:[] 
+ |  - 01[TonicUnderTest] <DUT>
+ |  |  - 02[02.INF] <INF>
+> freed ids set()
+> next id 3
+> cleanup queue []
+
+```
+
+## 1. Creation Cycle
+
+### Execution Flow
+```mermaid
+sequenceDiagram
+    autonumber
+    participant TestCode as TestCode
+    participant tt_main_catalyst as tt_main_catalyst
+    participant 02_INF as 02.INF
+    participant TonicUnderTest as TonicUnderTest
+    participant 04_INF as 04.INF
+    participant 03_INF as 03.INF
+    participant 05_INF as 05.INF
+
+    tt_main_catalyst->>tt_main_catalyst: _ttss__on_start
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_start
+    02_INF->>tt_main_catalyst: _ttss__add_tonic_to_catalyst
+    02_INF->>02_INF: _ttss__on_start
+    02_INF->>02_INF: ttse__on_start
+    TonicUnderTest->>tt_main_catalyst: _ttss__add_tonic_to_catalyst
+    TonicUnderTest->>TonicUnderTest: _ttss__on_start
+    TonicUnderTest->>TonicUnderTest: ttse__on_start
+    04_INF->>tt_main_catalyst: _ttss__add_tonic_to_catalyst
+    04_INF->>04_INF: _ttss__on_start
+    04_INF->>04_INF: ttse__on_start
+    03_INF->>tt_main_catalyst: _ttss__add_tonic_to_catalyst
+    03_INF->>03_INF: _ttss__on_start
+    03_INF->>03_INF: ttse__on_start
+    05_INF->>tt_main_catalyst: _ttss__add_tonic_to_catalyst
+    05_INF->>05_INF: _ttss__on_start
+    05_INF->>05_INF: ttse__on_start
+```
+
+### Sparkle Trace Log
+| ID | Tonic | Sparkle | Source | State (In &rarr; Out) | Duration |
+|---|---|---|---|---|---|
+| 000 | tt_main_catalyst | _ttss__on_start | tt_main_catalyst.__init__ | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | ttse__on_start | tt_main_catalyst.__init__ | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__add_tonic_to_catalyst | 02.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 002 | 02.INF | _ttss__on_start | 02.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 002 | 02.INF | ttse__on_start | 02.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__add_tonic_to_catalyst | TonicUnderTest.__init__ | -- &rarr; -- | 0.0000s |
+| 001 | TonicUnderTest | _ttss__on_start | TonicUnderTest.__init__ | -- &rarr; -- | 0.0000s |
+| 001 | TonicUnderTest | ttse__on_start | TonicUnderTest.__init__ | -- &rarr; -- | 0.0003s |
+| 000 | tt_main_catalyst | _ttss__add_tonic_to_catalyst | 04.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 004 | 04.INF | _ttss__on_start | 04.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 004 | 04.INF | ttse__on_start | 04.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__add_tonic_to_catalyst | 03.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 003 | 03.INF | _ttss__on_start | 03.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 003 | 03.INF | ttse__on_start | 03.INF.__init__ | -- &rarr; -- | 0.0001s |
+| 000 | tt_main_catalyst | _ttss__add_tonic_to_catalyst | 05.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 005 | 05.INF | _ttss__on_start | 05.INF.__init__ | -- &rarr; -- | 0.0000s |
+| 005 | 05.INF | ttse__on_start | 05.INF.__init__ | -- &rarr; -- | 0.0000s |
+
+**Stop Conditions Met:** `timeout`
+
+### Probe Mutations
+| Tonic | Sparkle | Probe | Old Value | New Value |
+|---|---|---|---|---|
+| tt_main_catalyst | _ttss__on_start | life_cycle | `10` | `11` |
+| 02.INF | _ttss__on_start | life_cycle | `10` | `11` |
+| TonicUnderTest | _ttss__on_start | life_cycle | `10` | `11` |
+| 04.INF | _ttss__on_start | life_cycle | `10` | `11` |
+| 03.INF | _ttss__on_start | life_cycle | `10` | `11` |
+| 05.INF | _ttss__on_start | life_cycle | `10` | `11` |
+
+### Intermediate Ledger Dump
+
+### Ledger Dump
+```text
+Ledger dump
+ - 00[tt_main_catalyst] <ttDistiller> catalyzing:[2, 1, 4, 3, 5] 
+ |  - 01[TonicUnderTest] <DUT>
+ |  |  - 02[02.INF] <INF>
+ |  |  - 03[03.INF] <INF>
+ |  |  |  - 04[04.INF] <INF>
+ |  |  |  - 05[05.INF] <INF>
+> freed ids set()
+> next id 6
+> cleanup queue []
+
+```
+
+## 2. Finish Cycle
+
+### Execution Flow
+```mermaid
+sequenceDiagram
+    autonumber
+    participant TestCode as TestCode
+    participant TonicUnderTest as TonicUnderTest
+    participant 02_INF as 02.INF
+    participant 03_INF as 03.INF
+    participant 04_INF as 04.INF
+    participant 05_INF as 05.INF
+    participant tt_main_catalyst as tt_main_catalyst
+
+    TestCode->>TonicUnderTest: ttsc__finish
+    TonicUnderTest->>TonicUnderTest: ttse__on_start_finishing
+    TonicUnderTest->>02_INF: ttsc__finish
+    TonicUnderTest->>03_INF: ttsc__finish
+    02_INF->>02_INF: ttse__on_start_finishing
+    03_INF->>03_INF: ttse__on_start_finishing
+    02_INF->>02_INF: _ttss__complete
+    03_INF->>04_INF: ttsc__finish
+    03_INF->>05_INF: ttsc__finish
+    02_INF->>02_INF: ttse__on_finished
+    02_INF->>02_INF: _ttss__on_completion
+    02_INF->>tt_main_catalyst: _ttss__remove_tonic_from_catalyst
+    04_INF->>04_INF: ttse__on_start_finishing
+    05_INF->>05_INF: ttse__on_start_finishing
+    04_INF->>04_INF: _ttss__complete
+    05_INF->>05_INF: _ttss__complete
+    04_INF->>04_INF: ttse__on_finished
+    04_INF->>04_INF: _ttss__on_completion
+    04_INF->>tt_main_catalyst: _ttss__remove_tonic_from_catalyst
+    05_INF->>05_INF: ttse__on_finished
+    05_INF->>05_INF: _ttss__on_completion
+    05_INF->>tt_main_catalyst: _ttss__remove_tonic_from_catalyst
+    05_INF->>03_INF: _ttss__complete
+    03_INF->>03_INF: ttse__on_finished
+    03_INF->>03_INF: _ttss__on_completion
+    03_INF->>tt_main_catalyst: _ttss__remove_tonic_from_catalyst
+    03_INF->>TonicUnderTest: _ttss__complete
+    tt_main_catalyst->>tt_main_catalyst: ttsc__finish
+    TonicUnderTest->>TonicUnderTest: ttse__on_finished
+    TonicUnderTest->>TonicUnderTest: _ttss__on_completion
+    TonicUnderTest->>tt_main_catalyst: _ttss__remove_tonic_from_catalyst
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_start_finishing
+    TonicUnderTest->>tt_main_catalyst: _ttss__complete
+    tt_main_catalyst->>tt_main_catalyst: ttsc__finish
+    tt_main_catalyst->>tt_main_catalyst: _ttss__complete
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_finished
+    tt_main_catalyst->>tt_main_catalyst: _ttss__on_completion
+```
+
+### Sparkle Trace Log
+| ID | Tonic | Sparkle | Source | State (In &rarr; Out) | Duration |
+|---|---|---|---|---|---|
+| 001 | TonicUnderTest | ttsc__finish | TestCode | -- &rarr; -- | 0.0000s |
+| 001 | TonicUnderTest | ttse__on_start_finishing | TonicUnderTest.ttsc__finish | -- &rarr; -- | 0.0000s |
+| 002 | 02.INF | ttsc__finish | TonicUnderTest.finish | -- &rarr; -- | 0.0000s |
+| 003 | 03.INF | ttsc__finish | TonicUnderTest.finish | -- &rarr; -- | 0.0000s |
+| 002 | 02.INF | ttse__on_start_finishing | 02.INF.ttsc__finish | -- &rarr; -- | 0.0000s |
+| 003 | 03.INF | ttse__on_start_finishing | 03.INF.ttsc__finish | -- &rarr; -- | 0.0000s |
+| 002 | 02.INF | _ttss__complete | 02.INF.finish | -- &rarr; -- | 0.0000s |
+| 004 | 04.INF | ttsc__finish | 03.INF.finish | -- &rarr; -- | 0.0000s |
+| 005 | 05.INF | ttsc__finish | 03.INF.finish | -- &rarr; -- | 0.0000s |
+| 002 | 02.INF | ttse__on_finished | 02.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 002 | 02.INF | _ttss__on_completion | 02.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__remove_tonic_from_catalyst | 02.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 004 | 04.INF | ttse__on_start_finishing | 04.INF.ttsc__finish | -- &rarr; -- | 0.0000s |
+| 005 | 05.INF | ttse__on_start_finishing | 05.INF.ttsc__finish | -- &rarr; -- | 0.0000s |
+| 004 | 04.INF | _ttss__complete | 04.INF.finish | -- &rarr; -- | 0.0000s |
+| 005 | 05.INF | _ttss__complete | 05.INF.finish | -- &rarr; -- | 0.0000s |
+| 004 | 04.INF | ttse__on_finished | 04.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 004 | 04.INF | _ttss__on_completion | 04.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__remove_tonic_from_catalyst | 04.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 005 | 05.INF | ttse__on_finished | 05.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 005 | 05.INF | _ttss__on_completion | 05.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__remove_tonic_from_catalyst | 05.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 003 | 03.INF | _ttss__complete | 05.INF._ttss__on_completion | -- &rarr; -- | 0.0000s |
+| 003 | 03.INF | ttse__on_finished | 03.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 003 | 03.INF | _ttss__on_completion | 03.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__remove_tonic_from_catalyst | 03.INF._ttss__complete | -- &rarr; -- | 0.0000s |
+| 001 | TonicUnderTest | _ttss__complete | 03.INF._ttss__on_completion | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | ttsc__finish | tt_main_catalyst._ttss__remove_tonic_from_catalyst | -- &rarr; -- | 0.0000s |
+| 001 | TonicUnderTest | ttse__on_finished | TonicUnderTest._ttss__complete | -- &rarr; -- | 0.0000s |
+| 001 | TonicUnderTest | _ttss__on_completion | TonicUnderTest._ttss__complete | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__remove_tonic_from_catalyst | TonicUnderTest._ttss__complete | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | ttse__on_start_finishing | tt_main_catalyst.ttsc__finish | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__complete | TonicUnderTest._ttss__on_completion | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | ttsc__finish | tt_main_catalyst._ttss__remove_tonic_from_catalyst | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__complete | tt_main_catalyst.finish | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | ttse__on_finished | tt_main_catalyst._ttss__complete | -- &rarr; -- | 0.0000s |
+| 000 | tt_main_catalyst | _ttss__on_completion | tt_main_catalyst._ttss__complete | -- &rarr; -- | 0.0000s |
+
+**Stop Conditions Met:** `catalyst finished`
+
+### Performance: Top 3 Slowest Sparkles
+| Duration | Tonic | Sparkle |
+|---|---|---|
+| 0.0000s | 02.INF | _ttss__on_completion |
+| 0.0000s | tt_main_catalyst | _ttss__remove_tonic_from_catalyst |
+| 0.0000s | TonicUnderTest | ttsc__finish |
+
+### Probe Mutations
+| Tonic | Sparkle | Probe | Old Value | New Value |
+|---|---|---|---|---|
+| TonicUnderTest | ttsc__finish | life_cycle | `11` | `21` |
+| TonicUnderTest | ttse__on_start_finishing | life_cycle | `21` | `23` |
+| 02.INF | ttsc__finish | life_cycle | `11` | `21` |
+| 03.INF | ttsc__finish | life_cycle | `11` | `21` |
+| 02.INF | ttse__on_start_finishing | life_cycle | `21` | `22` |
+| 03.INF | ttse__on_start_finishing | life_cycle | `21` | `23` |
+| 04.INF | ttsc__finish | life_cycle | `11` | `21` |
+| 05.INF | ttsc__finish | life_cycle | `11` | `21` |
+| 02.INF | _ttss__on_completion | life_cycle | `22` | `30` |
+| 04.INF | ttse__on_start_finishing | life_cycle | `21` | `22` |
+| 05.INF | ttse__on_start_finishing | life_cycle | `21` | `22` |
+| 04.INF | _ttss__on_completion | life_cycle | `22` | `30` |
+| 05.INF | _ttss__on_completion | life_cycle | `22` | `30` |
+| 03.INF | _ttss__on_completion | life_cycle | `22` | `30` |
+| tt_main_catalyst | ttsc__finish | life_cycle | `11` | `21` |
+| TonicUnderTest | _ttss__on_completion | life_cycle | `22` | `30` |
+| tt_main_catalyst | _ttss__on_completion | life_cycle | `22` | `30` |
+
+### Final Ledger Dump
+
+### Ledger Dump
+```text
+Ledger dump
+> freed ids {0, 1, 2, 3, 4, 5}
+> next id 6
+> cleanup queue [<ID[-1]EOL INF 02.INF>, <ID[-1]EOL INF 04.INF>, <ID[-1]EOL INF 05.INF>, <ID[-1]EOL INF 03.INF>, <ID[-1]EOL DUT TonicUnderTest>, <ID[-1]EOL ttDistiller tt_main_catalyst>]
+
+```
+
+
+Process finished with exit code 0
+## `File: docs\_In the future (or not)\Future distiller.md`
+# TaskTonic Distiller Crucible: The Future of Event-Driven Testing
+
+## Overview
+The **Distiller Crucible** is a conceptual expansion of the `ttDistiller` laboratory environment. 
+It envisions a completely independent, event-driven testing ecosystem that runs parallel to the 
+production catalysts, offering unprecedented control, observation, and manipulation of 
+TaskTonic applications.
+
+## Core Features
+
+### 1. The Time Machine (Record & Replay)
+A lightweight, silent logger on the production `ttCatalyst` that records only incoming external 
+triggers and original states. If a bug occurs, this binary log can be loaded into the 
+Distiller Crucible. It acts as a DVR for the framework, replaying the exact sequence of sparkles 
+with identical timing and payloads, ensuring 100% reproducibility of asynchronous race conditions.
+
+### 2. The Chaos Catalyst (Chaos Engineering)
+A specialized test catalyst designed to break the system rather than assist it. Configured via 
+contracts, it randomly drops sparkles from the queue (simulating network loss), delays or 
+prematurely fires timers, and injects fuzzed data into probes. This ensures `ttLiquid` tonics 
+are robust and fail gracefully into error states rather than freezing.
+
+### 3. Hot-Swapping & State Injection
+Moves beyond observation into active manipulation. Using triggers, developers can pause the 
+execution queue dynamically. For example, a contract can specify to pause when a tonic enters 
+a certain state. Developers can then use a console or test script to live-mutate variables 
+(probes). Once resumed, the system's reaction to the injected reality can be immediately observed.
+
+### 4. Auto-Mocking Tonics
+To test a single tonic in isolation within a complex chain, the Crucible automatically generates 
+"shadow tonics" based on state-machines and `till_sparkle_in` contracts. These hollow shells 
+return the exact required sparkles at the right moments without executing the heavy underlying 
+logic, isolating the component under test.
+
+### 5. Live Telemetry Dashboard
+Replaces static end-of-run Markdown exports with a real-time WebSocket data stream to a local 
+web interface. Developers can watch a live-updating Mermaid diagram and state blocks that 
+dynamically change color (e.g., green for `ACTIVE`, red for `FNS_MUST`) as the test executes.
+
+## Implementation via ttSparkleStack
+The entire Crucible ecosystem can be elegantly implemented by leveraging the `ttSparkleStack`. 
+Because every single execution across all catalysts passes through the `push()` and `pop()` 
+methods of the stack, it serves as the ultimate, centralized interception point. 
+
+By attaching a static `ttCrucible` listener to the stack:
+*   **Recording:** `push()` silently serializes payloads and sources to a file without queue overhead.
+*   **Chaos/Mutation:** `push()` checks the Crucible for active contracts before executing the 
+    sparkle. If a chaos rule matches, it can modify `args`, overwrite `kwargs`, or deliberately 
+    abort the execution.
+*   **Hot-Swapping:** `push()` can evaluate a trigger and, if met, block the current thread 
+    safely while exposing the instance variables to the testing interface for live injection.
+
+This ensures zero changes are needed in the core `ttCatalyst` logic, keeping production blazing fast.## `File: docs\CoreConcepts\10 - TaskTonic  - The introduction.md`
 # TaskTonic Framework: Developer Documentation
 
 <img src="../assets/tasktonic-introduction.png" align="left" width="350" style="margin-right: 25px; margin-bottom: 20px; border-radius: 8px;" alt="TaskTonic Philosophy">
@@ -10019,6 +12766,8 @@ The core philosophy is based on the **Tonic**. Think of your running application
 *   **The Rule:** A Sparkle must be short-lived. If one bubble takes too long to rise (blocking code), the flow stops, and the fizz goes flat. In practice, this is rarely an issue, as most software processes are reactive chains of short events.
 
 This architecture allows you to write highly responsive, concurrent applications (like UIs or IoT controllers) without the race conditions and headaches of traditional multi-threading.
+And as a bonus testing and documenting is integrated the easy way.
+
 
 ---
 
@@ -10026,12 +12775,13 @@ This architecture allows you to write highly responsive, concurrent applications
 
 The framework is built on a strict hierarchy of classes.
 
-| Component | Class | Description |
-| :--- | :--- | :--- |
+| Component | Class | Description                                                                                                                                              |
+| :--- | :--- |:---------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **Liquid** | `ttLiquid` | The base substance. It handles identity, hierarchy (parent/child relationships), and lifecycle management in the `Ledger`. It is the passive foundation. |
-| **Tonic** | `ttTonic` | The active ingredient. Inherits from `ttLiquid`. It adds the ability to "sparkle" (execute code), manage state (State Machines), and log activity. |
-| **Catalyst** | `ttCatalyst` | The engine that makes the Tonic fizz. It owns the execution thread and the queue. It pulls Sparkles one by one and executes them. |
-| **Formula** | `ttFormula` | The recipe. The entry point of your application where you define the initial mix of Tonics and configuration settings. |
+| **Tonic** | `ttTonic` | The active ingredient. Inherits from `ttLiquid`. It adds the ability to "sparkle" (execute code), manage state (State Machines), and log activity.       |
+| **Catalyst** | `ttCatalyst` | The engine that makes the Tonic fizz. It owns the execution thread and the queue. It pulls Sparkles one by one and executes them.                        |
+| **Formula** | `ttFormula` | The recipe. The entry point of your application where you define the initial mix of Tonics and configuration settings.                                   |
+| **Distiller** | `ttDistiller` | The test and documentation engine. Write testscripts and know your fizz.                                                                                 |
 
 ---
 
@@ -10132,10 +12882,43 @@ Simply instantiate it. If it exists, you get the running instance.
 # In any other Tonic:
 my_db = Database() # Returns the existing Singleton
 ```
-
 ---
 
-## 6. Example: The Traffic Light
+## 6. Testing and documentation: the Distiller
+
+No testing, no trusting. And that can be difficult in concurrent coding. Use the Distiller to test your Tonics and generate documentation.
+```python
+from TaskTonic.ttTonicStore import ttDistillerFormula
+
+class MyTestApp(ttDistillerFormula):
+    # ... setup your test tonics ...
+    pass
+
+if __name__ == '__main__':
+    app = MyTestApp()
+    distiller = app.dist
+
+    # Define your contract and run the test
+    trace = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'stop_match_count': 1,
+        'tonics': {
+            'Device_Fast': {
+                'probes': ['cycle_count'],
+                'stop_on_probe': {'cycle_count': 1}
+            }
+        }
+    })
+
+    # Initialize the Markdown Report
+    distiller.md_create(title="Testing the Tonic")
+    distiller.md_add_txt("Start app and run to the end. Watch trace for output.")
+    distiller.md_add_trace_table(trace)
+    print(distiller.md_get_output())
+```
+---
+
+## 7. Example: The Traffic Light
 
 This example demonstrates `ttLiquid` hierarchy, Sparkles, and State Machine logic.
 
@@ -10836,7 +13619,7 @@ Testing software is fundamental, but testing **concurrent, asynchronous systems*
 
 TaskTonic eliminates these threading nightmares through its atomic **Sparkles** and sequential queue. But how do you test an asynchronous queue without relying on messy `time.sleep()` calls in your tests?
 
-Enter the **`ttDistiller`**: a specialized, deterministic test engine for TaskTonic.
+Enter the **`ttDistiller`**: a specialized, deterministic test engine and an unparalleled **documentation tool** for TaskTonic.
 
 ---
 
@@ -10855,8 +13638,8 @@ The `ttDistiller` replaces the standard `ttCatalyst` engine during testing. Inst
 
 You don't need a heavy testing framework to use the Distiller, but it integrates perfectly with them.
 
-* **Standalone:** You can write a simple Python script that instantiates a Distiller, runs your Tonic, and asserts conditions using standard `assert` statements.
-* **Pytest (Recommended):** You can use `pytest` fixtures to set up your Distiller, run your Tonics through their paces, and generate beautiful test reports. The Distiller runs synchronously in the main thread, making your `pytest` suite incredibly fast and 100% deterministic.
+* **Standalone (Living Documentation & Prototyping):** You can write a simple Python script that instantiates a Distiller and runs your Tonic. This approach is not just for assertions; it is absolutely perfect for generating **living documentation**. When trying to understand or tweak complex asynchronous flows, you can run a standalone script, copy the generated Markdown trace, and paste it into a viewer like [markdownlivepreview.com](https://markdownlivepreview.com/). This gives you instant, visual feedback on the exact consequences of your code changes.
+* **Pytest (Automated CI/CD):** You can use `pytest` fixtures to set up your Distiller, run your Tonics through their paces, and assert conditions. The Distiller runs synchronously in the main thread, making your test suite incredibly fast and 100% deterministic.
 
 ---
 
@@ -10894,6 +13677,17 @@ trace = distiller.sparkle(till_sparkle_in=['ttse__on_data_received'])
 When testing multiple Tonics interacting (e.g., a Client and a Server), the direct parameters fall short because you often need to wait until *both* systems reach a specific state. For this, you use the declarative `contract` dictionary. 
 
 The contract allows you to define strict **AND/OR logic**, assign independent conditions per Tonic, and "probe" internal variables without polluting the global trace. The Distiller uses a `_freeze_value` mechanism to safely create static snapshots of complex objects precisely before and after every Sparkle.
+
+#### Contract Parameters Overview
+
+| Parameter | Scope | Description |
+|---|---|---|
+| `timeout` | Global | Maximum time in seconds before forcing a stop condition. Default is a high fallback value. |
+| `stop_match_count` | Global | Tonics required to meet conditions to halt execution. Use `'all'` (AND) or `1` (OR). |
+| `till_state_in` | Per-Tonic | List of states. The Distiller stops when the Tonic transitions into one of these states. |
+| `till_sparkle_in` | Per-Tonic | List of Sparkle methods. The Distiller stops after the specified Sparkle is executed. |
+| `probes` | Per-Tonic | Variables to snapshot before and after every Sparkle, storing them in the trace log. |
+| `stop_on_probe` | Per-Tonic | A dictionary (e.g., `{'is_ready': True}`). Halts execution if the probe matches this exact value. |
 
 ```python
 # Tell the Distiller to stop ONLY when the Client is connected 
@@ -11036,8 +13830,222 @@ Because all Tonics in the same Formula share the same Catalyst engine, the Disti
 
 ---
 
-### Summary
-With TaskTonic and the `ttDistiller`, you gain the power to freeze time, inspect memory, profile execution speeds, and lock down your application's behavior with deterministic contracts.## `File: docs\CoreConcepts\30 - TaskTonic - Timers without waiting.md`
+## 6. Output & Visualization: Status vs. Print vs. Markdown
+
+Once your Distiller has run, you have three primary ways to interact with the execution data, depending on your needs.
+
+### 1. The Raw `status` Dictionary
+This is the unadulterated dictionary returned by `distiller.sparkle()`. It contains every timestamp, trace entry, and probe mutation in a structured format. 
+* **Best for:** Programmatic evaluation. You use this inside your test files to write `assert` statements and strictly validate logic, state changes, and stop conditions.
+
+### 2. The `stat_print()` Method
+A fast, lightweight console reporting tool. When you call `distiller.stat_print(trace)`, it formats the raw status dictionary into a readable CLI output, showing relative execution times, state changes, and source bindings.
+* **Best for:** Live debugging during development. When a test suddenly fails, this provides immediate, human-readable terminal feedback to spot what went wrong without leaving your IDE console.
+
+### 3. The Markdown Generator API (`md_document`)
+A built-in suite of documentation tools (e.g., `md_create`, `md_add_mermaid_flow`, `md_add_trace_table`) that translates raw status dictionaries into comprehensive, visual Markdown files. By passing single statuses, lists of statuses, or dictionary mappings like `{"Initialization": trace_1, "Failure Simulation": trace_2}`, you can generate detailed reports complete with dynamically drawn Mermaid sequence diagrams, state visualizations, and performance tables.
+* **Best for:** Permanent test artifacts, CI/CD pipeline summaries, and team communication. It provides a visual, irrefutable map of exactly how your asynchronous system behaved during a specific run.
+
+---
+
+## 7. Example: End-to-End Test and Markdown Output
+
+Below is an example of a simple standalone script that tests a `HelloWorld` Tonic. By chunking the execution into specific contracts and passing them to the Markdown generator, we create a step-by-step visual storyboard of the application's lifecycle.
+
+### The Python Test Script
+
+```python
+from TaskTonic import *
+from TaskTonic.ttTonicStore import ttDistillerFormula
+
+class HelloWorld(ttTonic):
+    def __init__(self, name=None, log_mode=None):
+        super().__init__(name, log_mode)
+        self.step_cnt = 0
+        self.to_state('hello')
+
+    def ttse__on_start(self):
+        ttTimerRepeat(seconds=1.5, name='tm_step')
+
+    def ttse_hello__on_enter(self):
+        self.log('Hello world')
+
+    def ttse_hello__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.to_state('welcome')
+
+    def ttse_welcome__on_enter(self):
+        self.log('Welcome to TaskTonic')
+
+    def ttse_welcome__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.to_state('ending')
+
+    def ttse_ending__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.ttsc__finish()
+
+
+class myApp(ttDistillerFormula):
+    def creating_formula(self):
+        return (
+            ('tasktonic/log/to', 'off'),
+        )
+
+    def creating_main_catalyst(self):
+        self.dist = super().creating_main_catalyst()
+        return self.dist
+
+    def creating_starting_tonics(self):
+        self.dut = HelloWorld(name='dut')
+
+
+if __name__ == '__main__':
+    app = myApp()
+
+    distiller = app.dist
+    dut = app.dut
+
+    # Initialize the Markdown Report
+    distiller.md_create(title="DISTILLER HELLO WORLD")
+
+    distiller.md_add_txt("## Single run to finish")
+    distiller.md_add_txt("Start app and run to the end. Watch trace for output.")
+    distiller.md_add_ledger()
+
+    trc1 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_start'],
+            },
+        }
+    })
+    trc2 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc3 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc4 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc5 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics': {
+            'dut': {
+                'probes': ['step_cnt']
+            },
+        }
+    })
+
+    trace = (
+        ('Initialisation', trc1),
+        ('Run till state is "hello"', trc2),
+        ('Run till state is "welcome"', trc3),
+        ('Run till state is "ending"', trc4),
+        ('Finishing', trc5),
+    )
+
+    # Process Finish Cycle Results into MD
+    distiller.md_add_mermaid_flow(trace)
+
+    print(distiller.md_get_output())
+
+    distiller.teardown_test_environment()
+```
+
+### The Generated Markdown Output
+
+# DISTILLER HELLO WORLD
+
+## Single run to finish
+
+Start app and run to the end. Watch trace for output.
+
+### Ledger Dump
+```text
+Ledger dump
+ - 00[tt_main_catalyst] <ttDistiller> catalyzing:[] 
+ - 01[dut] <HelloWorld>
+```
+
+### Execution Flow
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Tester as Tester
+    participant tt_main_catalyst as tt_main_catalyst
+    participant dut as dut
+    participant tm_step as tm_step
+
+    Note over Tester, tm_step: Initialisation
+
+    tt_main_catalyst->>tt_main_catalyst: _ttss__tonic_startup
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_start
+    dut->>tt_main_catalyst: _ttss__add_tonic_to_catalyst
+    dut->>dut: _ttss__tonic_startup
+    dut->>tm_step: __init__
+    dut->>dut: ttse__on_start
+    Note over Tester, tm_step: Run till state is "hello"
+
+    dut->>dut: _ttss__init_state
+    dut->>dut: _ttinternal_state_change_to
+    note over dut: state: -- -> hello
+    dut->>dut: ttse__on_enter
+    Note over Tester, tm_step: Run till state is "welcome"
+
+    tm_step->>dut: ttse__on_tm_step
+    note over dut: step_cnt: 0 -> 1
+    dut->>dut: ttse__on_exit
+    dut->>dut: _ttinternal_state_change_to
+    note over dut: state: hello -> welcome
+    dut->>dut: ttse__on_enter
+    Note over Tester, tm_step: Run till state is "ending"
+
+    tm_step->>dut: ttse__on_tm_step
+    note over dut: step_cnt: 1 -> 2
+    dut->>dut: ttse__on_exit
+    dut->>dut: _ttinternal_state_change_to
+    note over dut: state: welcome -> ending
+    dut->>dut: ttse__on_enter
+    Note over Tester, tm_step: Finishing
+
+    tm_step->>dut: ttse__on_tm_step
+    note over dut: step_cnt: 2 -> 3
+    dut->>dut: ttsc__finish
+    dut->>dut: ttse__on_start_finishing
+    tm_step->>dut: _ttss__on_infusion_completed
+    dut->>dut: _ttss__complete
+    note over dut: state: ending -> --
+    dut->>dut: ttse__on_finished
+    dut->>dut: _ttss__on_completion
+    dut->>tt_main_catalyst: _ttss__remove_tonic_from_catalyst
+    tt_main_catalyst->>tt_main_catalyst: ttsc__finish
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_start_finishing
+    tt_main_catalyst->>tt_main_catalyst: _ttss__complete
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_finished
+    tt_main_catalyst->>tt_main_catalyst: _ttss__on_completion
+```## `File: docs\CoreConcepts\30 - TaskTonic - Timers without waiting.md`
 # TaskTonic: Timers without waiting 
 
 <img src="../assets/tasktonic-timers.png" align="left" width="350" style="margin-right: 25px; margin-bottom: 20px; border-radius: 8px;" alt="TaskTonic Philosophy">
@@ -11581,7 +14589,7 @@ Services feature a unique, automated cleanup mechanism tied to their active user
 
 ### The Circular Dependency Problem
 
-If services blindly wait for their `service_bases` (clients) to drop to zero before shutting down, System Services can easily form circular deadlocks. For instance, Service A uses Service B, and Service B uses Service A. Neither will ever reach zero clients, creating "zombies" in the Ledger that prevent the application from shutting down cleanly.
+If services blindly wait for their `servicing_bases` (clients) to drop to zero before shutting down, System Services can easily form circular deadlocks. For instance, Service A uses Service B, and Service B uses Service A. Neither will ever reach zero clients, creating "zombies" in the Ledger that prevent the application from shutting down cleanly.
 
 ### The Solution: Service Dependency Tracing
 
@@ -11597,7 +14605,7 @@ When a consumer Tonic ends its lifecycle and calls `finish()`, a top-down cascad
 
 1. **Notification:** The finishing consumer notifies the Services it used that it is disconnecting.
   
-2. **De-registration:** The Service intercepts this and removes the consumer from its unique `service_bases` Set.
+2. **De-registration:** The Service intercepts this and removes the consumer from its unique `servicing_bases` Set.
   
 3. **Smart Teardown Check:** The Service runs the internal system sparkle `_ttss__on_service_base_removed()`. Instead of simply counting the list length, it iterates over the remaining clients and checks their tags.
   
@@ -11606,7 +14614,104 @@ When a consumer Tonic ends its lifecycle and calls `finish()`, a top-down cascad
 5. **The Closure:** If no *real* clients are left, the Service concludes its job is done. It automatically triggers `self.finish()`, stopping its state machine, deregistering from the Ledger, and firing a `ttsc__finish()` command down to all its internal children/infusions to clean up OS resources.
   
 
-*(Note: If you need to perform custom administration cleanup when a client disconnects, you can still override the optional user-level hook `ttse__on_service_base_removed(self, removed_base_id, bases_left)` in your Service class).*## `File: docs\TheToolbox\120 - TaskTonic - Networking and Sockets.md`
+*(Note: If you need to perform custom administration cleanup when a client disconnects, you can still override the optional user-level hook `ttse__on_service_base_removed(self, removed_base_id, bases_left)` in your Service class).*## `File: docs\CoreConcepts\20 - TaskTonic - The Liquid Lifecycle.md`
+# TaskTonic Lifecycle Architecture
+
+
+<img src="../assets/tasktonic-lifecycle.png" align="left" width="350" style="margin-right: 25px; margin-bottom: 20px; border-radius: 8px;" alt="TaskTonic Philosophy">
+
+
+This document details the lifecycle management, hierarchy, and initialization protocols of the TaskTonic framework. At the core of this architecture is `ttLiquid`, the base class for all active components.
+
+The framework utilizes an explicit state machine (`ttLC` - TaskTonic Life Cycle) to guarantee deterministic initialization, thread-safe service resolution, and secure memory cleanup, even when dealing with complex Multiple Inheritance (MRO) and C++ bindings like PySide.
+
+---
+
+## 1. Core Parameters & Hierarchy
+
+Every TaskTonic component is automatically embedded into the TaskTonic hierarchy by the `ttLiquid` class and receives three fundamental parameters upon creation:
+
+- **`id` (Integer):** A unique identifier guaranteed by the central `ttLedger`.
+- **`name` (String):** A human-readable identifier. If not explicitly provided, the framework generates one based on the `id` and class name (e.g., `01.MyComponent`). Names are reserved in the `ttLedger`.
+- **`life_cycle` (ttLC Enum):** The current state of the object (e.g., `NEW`, `CREATE`, `STATIC`, `FINISHED`).
+
+### The Hierarchy (Bases and Infusions)
+
+TaskTonic operates on a contextual hierarchy. When a liquid is created, it automatically detects its calling context via the `ttSparkleStack`.
+
+- **`base`:** The parent liquid that instantiated this component.
+- **`infusions`:** A list of child components (subjects) created by this liquid. When a base finishes, it cascades the finish command to all its infusions.
+
+---
+
+## 2. Configuration Flags (`_tt_...`)
+
+Developers can control the initialization behavior of a `ttLiquid` declaratively by setting class-level flags. The framework strongly prefers these explicit flags over dynamic parameter injection via `super().__init__()`.
+
+### Service & Hierarchy Flags
+
+- **`_tt_is_service` (bool | str):** Marks the class as a Singleton Service. If `True`, a generic service is created (requires `name` upon instantiation). If a string is provided, the service is rigidly bound to that name.
+- **`_tt_base_liquid` (bool):** If `True`, this component refuses to attach to a `base` (parent context) and acts as an independent root liquid in the hierarchy.
+
+### Forcing Attributes (Fail-Fast Configuration)
+
+- **`_tt_force_name` (str):** Hardcodes the name of the component. If a developer attempts to pass a different name during instantiation, the framework raises a `RuntimeError`.
+- **`_tt_force_log_mode` (ttLog):** Hardcodes the logging level. Bypasses inherited log modes and prevents modifications via `kwargs`.
+- **`_tt_force_stealth_logging` (bool):** A convenience flag to permanently lock the logger to `STEALTH` mode (no output), overriding all other settings.
+
+---
+
+## 3. Phase 1: Creation (`NEW` -> `CREATE` -> `STATIC`)
+
+The creation phase is highly secured by the `__ttLiquidMeta` metaclass and the `_tt_route_init` router. This ensures that the framework infrastructure is fully operational *before* any user code is executed.
+
+1. **Metaclass Interception (`NEW`):** The metaclass captures the instantiation and forces the execution through `_tt_route_init`.
+2. **Bootstrap (`CREATE`):** The router executes `_bootstrap()`. This is a one-time operation that:
+  - Claims the `name` and `id` from the ledger.
+  - Binds the object to its `base`.
+  - Initializes the `ttLogger` based on the provided parameters or `_tt_` flags.
+  - Inherits service dependencies.
+3. **The `__init__` Chain:** The router triggers the Python `super()` chain.
+  - *Security:* To protect against C++ MRO quirks (like PySide executing `__init__` multiple times), the router tracks executed initializations in a `_tt_executed_inits` set.
+  - *Immutability:* The router monitors `kwargs` (`name` and `log_mode`). If a subclass attempts to alter these core parameters dynamically via a nested `super()` call, a `RuntimeError` is raised.
+4. **Finalization (`STATIC`):** The router cleans up temporary tracking variables, logs the creation phase, and transitions the state to `STATIC`.
+
+---
+
+## 4. Phase 2: Services (`STATIC` & `SPARKLING`)
+
+When a developer requests a component flagged with `_tt_is_service`, the `ttLedger` checks if it already exists.
+
+If it exists, the `__new__` method intercepts the creation and returns the existing instance. The router detects that the object is already `STATIC` (or active) and executes `_tt_handle_existing_service()` instead of rebooting the object.
+
+- The existing service registers the calling liquid as a new contextual base (added to `service_bases`).
+- It fires the `_tt_init_service_base` hook, allowing the service to react to the new context.
+
+---
+
+## 5. Phase 3 & 4: Finish and Detachment
+
+*(Note: The full cascading finish logic for asynchronous tonics is currently under development. The following applies to the core synchronous liquid destruction).*
+
+When a liquid is done, it calls `finish()`.
+
+1. **Cascading:** The liquid commands all its `infusions` (children) to finish.
+2. **Unregistering:** Once all infusions are completed, the liquid detaches from its `base` and unregisters its `id` from the `ttLedger`.
+3. **The Shell (`ttFinishedLiquid`):** To prevent dangling references and memory leaks (especially critical for large data or UI components), the object undergoes a forced mutation.
+
+### The `ttFinishedLiquid` Security Shell
+
+Upon completion, the framework replaces the object's class with `ttFinishedLiquid` and clears its internal `__dict__`. The object transitions to the `DETACHED` state.
+
+This has strict consequences:
+
+- **Memory Cleared:** All internal variables (dataframes, widget references) are instantly garbage-collected.
+- **Fail-Fast Data Access:** Any attempt to read or write attributes (e.g., `my_liquid.some_data = 5`) raises a hard `AttributeError`.
+- **Safe Sparkle Blocking:** If an external system (like an async timer or a UI event) attempts to fire a method registered in the `sparkles` whitelist, the shell intercepts it. Instead of crashing the application, it:
+  1. Returns a harmless `_noop` (No Operation).
+  2. Logs a `WARNING`.
+  3. Safely triggers the `ttse__on_system_error` hook in the calling tonic to gracefully handle the stale event.
+- **Idempotency:** Requesting the `id` of a finished liquid will safely and permanently return `-1`.## `File: docs\TheTonicStore\120 - TaskTonic - Networking and Sockets.md`
 # TaskTonic Networking (`ttNetworking`)
 
 The `ttNetworking` module provides a robust, non-blocking, asynchronous network stack fully integrated into the TaskTonic framework. It allows you to build highly concurrent network applications—like chat servers, IoT brokers, or webhook listeners—without writing a single line of traditional threading or `asyncio` boilerplate.
@@ -11620,7 +14725,17 @@ For the standard developer, the networking module exposes simple, state-aware ha
 ### TCP Communication (`TcpSocketHandler`)
 The TCP handler can act as both a client and a server. It automatically manages connection states, buffering, and background reconnection.
 
-**Example: A Simple TCP Echo Server**
+**API Reference:**
+
+| Initialization / Sparkle | Description | Type |
+| :--- | :--- | :--- |
+| `TcpStrSocketHandler(as_server, host, port)` | Instantiates a handler for simple string communication. Can bind as server or connect as client. | Initialization |
+| `TcpDictSocketHandler(...)` | Instantiates a handler that safely packs and unpacks Python dictionaries. | Initialization |
+| `ttsc__send_data(data)` | Asynchronously transmits the provided data payload. | Command |
+| `ttse__on_socket_data(data)` | Event triggered when incoming data has been received (and decoded/unpacked). | Event |
+| `ttse__on_socket_connected(addr)` | Event triggered when the connection to the host is successfully established. | Event |
+
+**Example 1: A Simple TCP Echo Server**
 ```python
 from TaskTonic import ttTonic
 from TaskTonic.ttTonicStore.ttNetworking import TcpStrSocketHandler
@@ -11640,9 +14755,61 @@ class EchoServer(ttTonic):
         self.net.ttsc__send_data(f"ECHO: {data}")
 ```
 
+**Example 2: TCP Server with Multi-Client Sessions**
+For applications handling multiple concurrent clients, you should separate the listener logic from the session logic. A manager creates a `TcpServer` that queues incoming connections, while dedicated session Tonics pick them up using the `use_server` argument.
+
+```python
+from TaskTonic import ttTonic
+from TaskTonic.ttTonicStore.ttNetworking import TcpServer, TcpStrSocketHandler
+
+class ServerSession(ttTonic):
+    """Handles an individual client connection."""
+    def ttse__on_start(self):
+        self.log("Session started. Binding to server queue...")
+        # Attach to the existing server. The server will pair this handler
+        # with the next incoming connection in its queue automatically.
+        self.net = TcpStrSocketHandler(use_server='MyDemoServer')
+
+    def ttse__on_socket_data(self, data):
+        # Respond to the specific client
+        self.net.ttsc__send_data(f"Pong: {data}")
+
+    def ttse__on_socket_finished(self):
+        self.log("Client disconnected. Cleaning up session.")
+        self.finish()
+
+class ServerManager(ttTonic):
+    """Manages the main server socket and spawns sessions for incoming clients."""
+    def ttse__on_start(self):
+        self.log("Starting Server Manager...")
+        
+        # Start the TCP server and bind new connections to our local sparkle
+        self.server = TcpServer(
+            port=8888,
+            max_clients=20,
+            name='MyDemoServer',
+            on_new_sparkle=self.ttsc__handle_new_connection
+        )
+
+    def ttsc__handle_new_connection(self, addr):
+        self.log(f"Manager received new connection from {addr}. Spawning session.")
+        # Spawning a new session automatically claims the queued connection
+        ServerSession()
+```
+
 ### UDP Communication (`UdpSocketHandler`)
 UDP is connectionless and stateless. It is ideal for high-speed, loss-tolerant streams or simple "Ping-Pong" broadcasts.
 
+**API Reference:**
+
+| Initialization / Sparkle | Description | Type |
+| :--- | :--- | :--- |
+| `UdpSocketHandler(as_server, host, port)` | Listens on a specific port (if `as_server=True`) or claims an ephemeral OS port (if `as_server=False`). | Initialization |
+| `UdpDictSocketHandler(...)` | Automatically handles `pickle` serialization for dictionary objects. | Initialization |
+| `ttsc__send_data(data, target_addr)` | Sends a payload to a specific target address (tuple of IP and Port). | Command |
+| `ttse__on_udp_data(data, addr)` | Triggered on incoming datagrams, providing both the payload and the sender's address. | Event |
+
+**Example: UDP Ping Client**
 ```python
 from TaskTonic import ttTonic
 from TaskTonic.ttTonicStore.ttNetworking import UdpDictSocketHandler
@@ -11662,14 +14829,21 @@ class PingClient(ttTonic):
 
 ### HTTP Webhooks
 TaskTonic includes lightweight, asynchronous HTTP handlers designed specifically for IoT webhooks (like Shelly buttons) or quick REST API calls.
-* **`HttpServerHandler`**: Listens for incoming GET/POST requests and auto-replies with `200 OK`.
-* **`HttpClientHandler`**: Sends asynchronous HTTP requests to endpoints.
+
+**API Reference:**
+
+| Initialization / Sparkle | Description | Type |
+| :--- | :--- | :--- |
+| `HttpServerHandler(port)` | Starts a local server that parses incoming GET/POST requests and auto-replies with `200 OK`. | Initialization |
+| `HttpClientHandler(host, port)` | Creates an asynchronous client to dispatch HTTP requests. | Initialization |
+| `ttsc_connected__get(path)` | Sends an HTTP GET request to the specified path using `Connection: close`. | Command |
+| `ttse__on_socket_data(data)` | Returns the parsed HTTP data as a dictionary (e.g., `{'method': 'GET', 'url': '/relay/0?turn=on'}`). | Event |
 
 ---
 
 ## 2. Extending Sockets (Serialization & Fragmentation)
 
-Network streams (especially TCP) do not guarantee that your data arrives in neat, complete packages. A 10KB JSON payload might arrive in chunks, or two rapid messages might be glued together.
+Network streams (especially TCP) do not guarantee that your data arrives in neat, complete packages. A 10KB JSON payload might arrive in chunks, or two rapid messages might be glued together. 
 
 TaskTonic provides a clean interface to solve this. You do not modify the base `TcpSocketHandler`. Instead, you subclass it and override two specific methods: `send_data_conversion` and `rcv_data_conversion`.
 
@@ -11718,30 +14892,29 @@ class TcpDictSocketHandler(TcpSocketHandler):
 
 ## 3. Developer Notes: The `SelectorService` Engine
 
-*(This section details the internal mechanics of `ttNetworking`. Standard users do not need to interact with this layer.)*
+*(This section details the internal mechanics of `ttNetworking`. Standard users do not need to interact with this layer, but understanding it is crucial for framework developers.)*
 
 Under the hood, all socket handlers delegate their raw OS-level operations to the `SelectorService`. This service is a specialized `ttCatalyst` that runs in the background. Its design solves several critical concurrency challenges inherent to Python.
 
 ### The Dual-Wait Problem
-A standard TaskTonic `ttCatalyst` executes a `while` loop that sleeps efficiently by calling `queue.get(timeout=next_timer)`. It only wakes up when a Sparkle is queued or a timer expires.
+A standard TaskTonic `ttCatalyst` executes a `while` loop that sleeps efficiently by calling `queue.get(timeout=next_timer)`. It only wakes up when a Sparkle is queued or a timer expires. 
 
-However, network sockets require the application to wait for the Operating System (via `selectors.select()`). Python cannot efficiently block a single thread on *both* a Queue and an OS Selector simultaneously without relying on heavy polling (busy-waiting).
+However, network sockets require the application to wait for the Operating System (via `selectors.select()`). Python cannot efficiently block a single thread on *both* a standard Queue and an OS Selector simultaneously without relying on heavy polling (busy-waiting), which burns CPU cycles.
 
 ### The Dummy Socket Solution
-To solve this, the `SelectorService` overrides the core Catalyst loop to block exclusively on the OS `selector`. 
-To ensure the Catalyst still processes normal TaskTonic Sparkles, it uses a custom `MyNotifyingQueue`. Whenever a Sparkle is put into this queue, it writes a single byte (`b'1'`) to an internal, hidden dummy socket pair (`_queue_filled_notify_channel`). This instantly wakes up the OS selector, allowing the Catalyst to process the Sparkle queue.
+To solve this, the `SelectorService` overrides the core Catalyst loop to block exclusively on the OS `selector`. To ensure the Catalyst still processes normal TaskTonic Sparkles, it uses a custom `MyNotifyingQueue`. Whenever a Sparkle is put into this queue, it writes a single byte (`b'1'`) to an internal, hidden dummy socket pair (`_queue_filled_notify_channel`). This instantly wakes up the OS selector, allowing the Catalyst to process the Sparkle queue.
 
 ### Atomic Concurrency Benefits
-By forcing all network I/O to run inside the *same* Catalyst thread, TaskTonic's uninterruptible Sparkle mechanism applies to network traffic. There are no race conditions between sending data, disconnecting, and receiving data. Locks (`threading.Lock`) are entirely obsolete.
+A key architectural feature of TaskTonic networking is that **all sockets and their handlers run in the `SelectorService` thread**. By forcing all network I/O and socket handlers into the *same* Catalyst thread, TaskTonic's uninterruptible Sparkle mechanism applies seamlessly to network traffic. There are no race conditions between sending data, disconnecting, and receiving data. Traditional locks (`threading.Lock`) are entirely obsolete because operations are inherently serialized by the Sparkle queue.
 
 ### Level-Triggered Events vs. Edge-Triggered
-A crucial architectural decision was made regarding how data is read. OS Selectors in Python are **Level-Triggered** (not Edge-Triggered). This means the OS will constantly scream *"I have data!"* as long as the receive buffer is not empty.
+Another crucial architectural decision was made regarding how data is read. OS Selectors in Python are **Level-Triggered** (not Edge-Triggered). This means the OS will constantly scream *"I have data!"* as long as the receive buffer is not empty.
 
-If TaskTonic simply placed a `ttse__on_data_ready` Sparkle on the queue when the selector fired, the selector might fire hundreds of times before the Catalyst actually executes that Sparkle and drains the OS buffer.
+If TaskTonic simply placed a `ttse__on_data_ready` Sparkle on the queue when the selector fired, the selector might fire hundreds of times before the Catalyst actually executes that Sparkle and drains the OS buffer, flooding the queue.
 
 **The Solution:** The `SelectorService` reads the data *immediately* inside the active `select()` loop. This instantly drains the OS buffer, silencing the selector. The raw byte data is then passed directly as a parameter into the Sparkle work order (`rd_sparkle(data)`). 
 
-Because the `SelectorService` Catalyst reads the data and executes the Sparkle within the exact same thread, the data can be passed safely by reference without triggering TaskTonic's cross-thread `copy.deepcopy()` overhead. This results in incredibly fast, memory-efficient networking.## `File: docs\TheToolbox\110 - TaskTonic - PySide UI the TaskTonic way.md`
+Because the `SelectorService` Catalyst reads the data and executes the Sparkle within the exact same thread, the data can be passed safely by reference without triggering TaskTonic's cross-thread `copy.deepcopy()` overhead. This results in incredibly fast, memory-efficient networking that respects the framework's reactive philosophy.## `File: docs\TheTonicStore\110 - TaskTonic - PySide UI the TaskTonic way.md`
 # TaskTonic & PySide6 Integration Guide
 
 Building graphical user interfaces in Python often leads to a common trap: a background calculation or a long-running process freezes the entire application window. Traditionally, developers solve this by wrestling with `QThread`, custom signals, and complex worker classes. 

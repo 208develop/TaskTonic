@@ -45,3 +45,11 @@ and redesign of the `Store` for smart central data and state distribution.
 ### Fixed
 - When service where depending on each other locking on finish was possible. A dependency tracing mechanism will prevent this. 
 - Documentation cleanup
+
+## [0.2.3] - 2026-07-21
+### New
+- Networking module: TCP (multiclient server) / UDP / HTTP
+- Distiller Markdown generator for tonic documentation.
+
+### Fixed
+- The .finish() (ttsc__finish() procedure was not working correctly.
