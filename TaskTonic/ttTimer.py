@@ -12,9 +12,9 @@ class ttTimer(ttLiquid):
     """
     TIMER_PATTERN = re.compile(r"(tm|tmr|timer)_|_(tm|tmr|timer)")
 
-    def __init__(self, name=None, sparkle_back=None):
+    def __init__(self, sparkle_back=None, **kwargs):
         from TaskTonic.ttLogger import ttLog
-        super().__init__(name=name, log_mode=ttLog.QUIET)
+        super().__init__(**kwargs)
         if self.__class__ is ttTimer:
             raise RuntimeError('ttTimer is a base class and not meant to be instantiated')
         self.expire = -1  # -1 -> timer not running
@@ -88,6 +88,10 @@ class ttTimer(ttLiquid):
         if reference >= self.expire:
             sp_stck = ttSparkleStack()
             info = {'id': self.id, 'name': self.name}
+
+            # Update the source explicitly for this timer execution
+            sp_stck.source = (self, 'expired', self.id)
+
             sp_stck.push(self, 'expired')
             self.sparkle_back(info)
             sp_stck.pop()
@@ -100,7 +104,7 @@ class ttTimer(ttLiquid):
         raise Exception('Timer callback_and_reload() must be overridden with proper implementation')
 
     def finish(self):
-        if self.finishing or self.id == -1:
+        if self.life_cycle.isfinishing() or self.id == -1:
             return
 
         self.stop()

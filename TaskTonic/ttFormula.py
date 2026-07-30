@@ -1,8 +1,8 @@
 from .ttSparkleStack import ttSparkleStack
 from .ttLedger import ttLedger
 from .ttCatalyst import ttCatalyst
-
 import time
+
 
 class ttFormula():
     def __init__(self):
@@ -68,26 +68,28 @@ class ttFormula():
             raise RuntimeError(f'Main catalyst {main_catalyst} in formula is not a ttCatalyst instance')
 
         # 5/ TONICS, startup the system by creating the starting tonics ---------------------------------------------
-        sp_stck.push(self.ledger.get_tonic_by_name('tt_main_catalyst'), '__formula__')
+        # sp_stck.push(self.ledger.get_tonic_by_name('tt_main_catalyst'), '__formula__')
+        sp_stck.push(None, '__formula__')
         self.creating_starting_tonics()
         sp_stck.pop()
+
 
         # 6/ STARTUP, start created catalysts and them start main catalyst ------------------------------------------
         if not self.ledger.formula.get('tasktonic/testing/dont_start_catalysts', False):
 
             self.ledger.update_formula('tasktonic/project/status', 'start_catalysts')
-            for essence in self.ledger.tonics[1:].copy(): # must be copied, because threads get started and ledger can be changed
-                if isinstance(essence, ttCatalyst):
-                    essence.start_sparkling()
+            for liquid in [l for tid, l in self.ledger.tonics.items() if tid > 0]: # must be copied, because threads get started and ledger can be changed
+                if isinstance(liquid, ttCatalyst):
+                    liquid.start_sparkling()
 
             self.ledger.update_formula('tasktonic/project/status', 'main_running')
             main_catalyst.start_sparkling()
             self.ledger.update_formula('tasktonic/project/status', 'main_finished')
 
             # notify unfinished catalysts in ledger records
-            for essence in self.ledger.tonics[1:].copy():
-                if hasattr(essence, '_ttss__main_catalyst_finished'):
-                    essence._ttss__main_catalyst_finished()
+            for liquid in [l for tid, l in self.ledger.tonics.items() if tid > 0]:
+                if hasattr(liquid, '_ttss__main_catalyst_finished'):
+                    liquid._ttss__main_catalyst_finished()
 
 
 

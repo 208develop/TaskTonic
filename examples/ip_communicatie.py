@@ -173,7 +173,7 @@ class SocketHandler(ttTonic):
 
         from TaskTonic import ttLedger
         l = ttLedger()
-        srv = l.get_service_essence('selector_handling_service')
+        srv = l.get_service_by_name('selector_handling_service')
         if not srv:
             srv = SelectorHandler(log=ttLog.QUIET)
 

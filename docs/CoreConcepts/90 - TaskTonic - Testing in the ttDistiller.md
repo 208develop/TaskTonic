@@ -6,7 +6,7 @@ Testing software is fundamental, but testing **concurrent, asynchronous systems*
 
 TaskTonic eliminates these threading nightmares through its atomic **Sparkles** and sequential queue. But how do you test an asynchronous queue without relying on messy `time.sleep()` calls in your tests?
 
-Enter the **`ttDistiller`**: a specialized, deterministic test engine for TaskTonic.
+Enter the **`ttDistiller`**: a specialized, deterministic test engine and an unparalleled **documentation tool** for TaskTonic.
 
 ---
 
@@ -25,8 +25,8 @@ The `ttDistiller` replaces the standard `ttCatalyst` engine during testing. Inst
 
 You don't need a heavy testing framework to use the Distiller, but it integrates perfectly with them.
 
-* **Standalone:** You can write a simple Python script that instantiates a Distiller, runs your Tonic, and asserts conditions using standard `assert` statements.
-* **Pytest (Recommended):** You can use `pytest` fixtures to set up your Distiller, run your Tonics through their paces, and generate beautiful test reports. The Distiller runs synchronously in the main thread, making your `pytest` suite incredibly fast and 100% deterministic.
+* **Standalone (Living Documentation & Prototyping):** You can write a simple Python script that instantiates a Distiller and runs your Tonic. This approach is not just for assertions; it is absolutely perfect for generating **living documentation**. When trying to understand or tweak complex asynchronous flows, you can run a standalone script, copy the generated Markdown trace, and paste it into a viewer like [markdownlivepreview.com](https://markdownlivepreview.com/). This gives you instant, visual feedback on the exact consequences of your code changes.
+* **Pytest (Automated CI/CD):** You can use `pytest` fixtures to set up your Distiller, run your Tonics through their paces, and assert conditions. The Distiller runs synchronously in the main thread, making your test suite incredibly fast and 100% deterministic.
 
 ---
 
@@ -64,6 +64,17 @@ trace = distiller.sparkle(till_sparkle_in=['ttse__on_data_received'])
 When testing multiple Tonics interacting (e.g., a Client and a Server), the direct parameters fall short because you often need to wait until *both* systems reach a specific state. For this, you use the declarative `contract` dictionary. 
 
 The contract allows you to define strict **AND/OR logic**, assign independent conditions per Tonic, and "probe" internal variables without polluting the global trace. The Distiller uses a `_freeze_value` mechanism to safely create static snapshots of complex objects precisely before and after every Sparkle.
+
+#### Contract Parameters Overview
+
+| Parameter | Scope | Description |
+|---|---|---|
+| `timeout` | Global | Maximum time in seconds before forcing a stop condition. Default is a high fallback value. |
+| `stop_match_count` | Global | Tonics required to meet conditions to halt execution. Use `'all'` (AND) or `1` (OR). |
+| `till_state_in` | Per-Tonic | List of states. The Distiller stops when the Tonic transitions into one of these states. |
+| `till_sparkle_in` | Per-Tonic | List of Sparkle methods. The Distiller stops after the specified Sparkle is executed. |
+| `probes` | Per-Tonic | Variables to snapshot before and after every Sparkle, storing them in the trace log. |
+| `stop_on_probe` | Per-Tonic | A dictionary (e.g., `{'is_ready': True}`). Halts execution if the probe matches this exact value. |
 
 ```python
 # Tell the Distiller to stop ONLY when the Client is connected 
@@ -206,5 +217,219 @@ Because all Tonics in the same Formula share the same Catalyst engine, the Disti
 
 ---
 
-### Summary
-With TaskTonic and the `ttDistiller`, you gain the power to freeze time, inspect memory, profile execution speeds, and lock down your application's behavior with deterministic contracts.
+## 6. Output & Visualization: Status vs. Print vs. Markdown
+
+Once your Distiller has run, you have three primary ways to interact with the execution data, depending on your needs.
+
+### 1. The Raw `status` Dictionary
+This is the unadulterated dictionary returned by `distiller.sparkle()`. It contains every timestamp, trace entry, and probe mutation in a structured format. 
+* **Best for:** Programmatic evaluation. You use this inside your test files to write `assert` statements and strictly validate logic, state changes, and stop conditions.
+
+### 2. The `stat_print()` Method
+A fast, lightweight console reporting tool. When you call `distiller.stat_print(trace)`, it formats the raw status dictionary into a readable CLI output, showing relative execution times, state changes, and source bindings.
+* **Best for:** Live debugging during development. When a test suddenly fails, this provides immediate, human-readable terminal feedback to spot what went wrong without leaving your IDE console.
+
+### 3. The Markdown Generator API (`md_document`)
+A built-in suite of documentation tools (e.g., `md_create`, `md_add_mermaid_flow`, `md_add_trace_table`) that translates raw status dictionaries into comprehensive, visual Markdown files. By passing single statuses, lists of statuses, or dictionary mappings like `{"Initialization": trace_1, "Failure Simulation": trace_2}`, you can generate detailed reports complete with dynamically drawn Mermaid sequence diagrams, state visualizations, and performance tables.
+* **Best for:** Permanent test artifacts, CI/CD pipeline summaries, and team communication. It provides a visual, irrefutable map of exactly how your asynchronous system behaved during a specific run.
+
+---
+
+## 7. Example: End-to-End Test and Markdown Output
+
+Below is an example of a simple standalone script that tests a `HelloWorld` Tonic. By chunking the execution into specific contracts and passing them to the Markdown generator, we create a step-by-step visual storyboard of the application's lifecycle.
+
+### The Python Test Script
+
+```python
+from TaskTonic import *
+from TaskTonic.ttTonicStore import ttDistillerFormula
+
+class HelloWorld(ttTonic):
+    def __init__(self, name=None, log_mode=None):
+        super().__init__(name, log_mode)
+        self.step_cnt = 0
+        self.to_state('hello')
+
+    def ttse__on_start(self):
+        ttTimerRepeat(seconds=1.5, name='tm_step')
+
+    def ttse_hello__on_enter(self):
+        self.log('Hello world')
+
+    def ttse_hello__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.to_state('welcome')
+
+    def ttse_welcome__on_enter(self):
+        self.log('Welcome to TaskTonic')
+
+    def ttse_welcome__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.to_state('ending')
+
+    def ttse_ending__on_tm_step(self, tinfo):
+        self.step_cnt += 1
+        self.ttsc__finish()
+
+
+class myApp(ttDistillerFormula):
+    def creating_formula(self):
+        return (
+            ('tasktonic/log/to', 'off'),
+        )
+
+    def creating_main_catalyst(self):
+        self.dist = super().creating_main_catalyst()
+        return self.dist
+
+    def creating_starting_tonics(self):
+        self.dut = HelloWorld(name='dut')
+
+
+if __name__ == '__main__':
+    app = myApp()
+
+    distiller = app.dist
+    dut = app.dut
+
+    # Initialize the Markdown Report
+    distiller.md_create(title="DISTILLER HELLO WORLD")
+
+    distiller.md_add_txt("## Single run to finish")
+    distiller.md_add_txt("Start app and run to the end. Watch trace for output.")
+    distiller.md_add_ledger()
+
+    trc1 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_start'],
+            },
+        }
+    })
+    trc2 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc3 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc4 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics':{
+            'dut': {
+                'probes': ['step_cnt'],
+                'till_sparkle_in': ['ttse__on_enter'],
+            },
+        }
+    })
+    trc5 = distiller.sparkle(contract={
+        'timeout': 5.0,
+        'tonics': {
+            'dut': {
+                'probes': ['step_cnt']
+            },
+        }
+    })
+
+    trace = (
+        ('Initialisation', trc1),
+        ('Run till state is "hello"', trc2),
+        ('Run till state is "welcome"', trc3),
+        ('Run till state is "ending"', trc4),
+        ('Finishing', trc5),
+    )
+
+    # Process Finish Cycle Results into MD
+    distiller.md_add_mermaid_flow(trace)
+
+    print(distiller.md_get_output())
+
+    distiller.teardown_test_environment()
+```
+
+### The Generated Markdown Output
+
+# DISTILLER HELLO WORLD
+
+## Single run to finish
+
+Start app and run to the end. Watch trace for output.
+
+### Ledger Dump
+```text
+Ledger dump
+ - 00[tt_main_catalyst] <ttDistiller> catalyzing:[] 
+ - 01[dut] <HelloWorld>
+```
+
+### Execution Flow
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Tester as Tester
+    participant tt_main_catalyst as tt_main_catalyst
+    participant dut as dut
+    participant tm_step as tm_step
+
+    Note over Tester, tm_step: Initialisation
+
+    tt_main_catalyst->>tt_main_catalyst: _ttss__tonic_startup
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_start
+    dut->>tt_main_catalyst: _ttss__add_tonic_to_catalyst
+    dut->>dut: _ttss__tonic_startup
+    dut->>tm_step: __init__
+    dut->>dut: ttse__on_start
+    Note over Tester, tm_step: Run till state is "hello"
+
+    dut->>dut: _ttss__init_state
+    dut->>dut: _ttinternal_state_change_to
+    note over dut: state: -- -> hello
+    dut->>dut: ttse__on_enter
+    Note over Tester, tm_step: Run till state is "welcome"
+
+    tm_step->>dut: ttse__on_tm_step
+    note over dut: step_cnt: 0 -> 1
+    dut->>dut: ttse__on_exit
+    dut->>dut: _ttinternal_state_change_to
+    note over dut: state: hello -> welcome
+    dut->>dut: ttse__on_enter
+    Note over Tester, tm_step: Run till state is "ending"
+
+    tm_step->>dut: ttse__on_tm_step
+    note over dut: step_cnt: 1 -> 2
+    dut->>dut: ttse__on_exit
+    dut->>dut: _ttinternal_state_change_to
+    note over dut: state: welcome -> ending
+    dut->>dut: ttse__on_enter
+    Note over Tester, tm_step: Finishing
+
+    tm_step->>dut: ttse__on_tm_step
+    note over dut: step_cnt: 2 -> 3
+    dut->>dut: ttsc__finish
+    dut->>dut: ttse__on_start_finishing
+    tm_step->>dut: _ttss__on_infusion_completed
+    dut->>dut: _ttss__complete
+    note over dut: state: ending -> --
+    dut->>dut: ttse__on_finished
+    dut->>dut: _ttss__on_completion
+    dut->>tt_main_catalyst: _ttss__remove_tonic_from_catalyst
+    tt_main_catalyst->>tt_main_catalyst: ttsc__finish
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_start_finishing
+    tt_main_catalyst->>tt_main_catalyst: _ttss__complete
+    tt_main_catalyst->>tt_main_catalyst: ttse__on_finished
+    tt_main_catalyst->>tt_main_catalyst: _ttss__on_completion
+```

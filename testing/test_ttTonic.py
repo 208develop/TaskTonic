@@ -1,7 +1,7 @@
 import pytest
 import threading
 from TaskTonic import ttTonic, ttFormula
-from TaskTonic.ttTonicStore import ttDistiller
+from TaskTonic.ttTonicStore import ttDistiller, ttDistillerFormula
 
 
 # --- Definition of a child Tonic to test infusions ---
@@ -75,15 +75,12 @@ class StateMachineTestTonic(ttTonic):
 
 
 # --- Definition of the Test Formula ---
-class TestRecipe(ttFormula):
+class TestRecipe(ttDistillerFormula):
     def creating_formula(self):
         return {
             'tasktonic/log/to': 'off',
             'tasktonic/log/default': 'full',
         }
-
-    def creating_main_catalyst(self):
-        ttDistiller(name='tt_main_catalyst')
 
     def creating_starting_tonics(self):
         StateMachineTestTonic(name="TestDevice")
@@ -101,7 +98,7 @@ def setup_distiller():
     yield distiller, dut
 
     # Teardown
-    distiller.finish_distiller()
+    distiller.teardown_test_environment()
 
 
 # --- Test Cases ---
@@ -196,12 +193,25 @@ def test_state_bound_sparkles(setup_distiller):
 
 def test_cleanup_infusions_on_finish(setup_distiller):
     distiller, dut = setup_distiller
+    distiller.md_create('test_cleanup_infusions_on_finish')
+    distiller.md_add_ledger()
 
     dut.ttsc__start_up_infusion()
-    distiller.sparkle(timeout=0.5)
+    trace = distiller.sparkle(contract={
+        'timeout': 0.5,
+        'tonics': {
+            '02.MockInfusion':{
+                'probes': ['is_running', 'is_finished'],
+                'stop_on_probe': {'is_running': True}
+            },
+        },
+    })
+
+    assert 'contract_met' in trace['stop_condition']
+    distiller.md_add_mermaid_flow(trace)
+    distiller.md_add_ledger()
 
     child_tonic = distiller.ledger.get_tonic_by_name('02.MockInfusion')
-
     assert child_tonic is not None
 
     if not child_tonic.is_running:
@@ -211,7 +221,19 @@ def test_cleanup_infusions_on_finish(setup_distiller):
     dut.ttsc__dut_finish()
 
     # Wait until the catalyst runs out of things to do or the DUT finishes
-    distiller.sparkle(timeout=1.0)
+    trace = distiller.sparkle(contract={
+        'timeout': 0.5,
+        'tonics': {
+            '02.MockInfusion': {
+                'probes': ['is_running', 'is_finished'],
+            },
+        },
+    })
+
+    distiller.md_add_mermaid_flow(trace)
+    distiller.md_add_ledger()
+
+    print(distiller.md_get_output())
 
     if not child_tonic.is_finished:
         pytest.fail("Child infusion was not finished when the parent finished.")

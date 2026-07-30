@@ -86,7 +86,7 @@ class ttPysideWidget(ttPysideMixin, QWidget, ttTonic, metaclass=ttPysideMeta):
         pass
 
     def closeEvent(self, event):
-        if self.finishing:
+        if self.life_cycle.isfinishing():
             event.accept()
         else:
             event.ignore()
@@ -110,7 +110,7 @@ class ttPysideWindow(ttPysideMixin, QMainWindow, ttTonic, metaclass=ttPysideMeta
         QMainWindow.__init__(self, qt_parent)
 
     def closeEvent(self, event):
-        if self.finishing:
+        if self.life_cycle.isfinishing():
             event.accept()
         else:
             event.ignore()

@@ -53,20 +53,44 @@ class ttSparkleStack:
             instance.catalyst = None
             instance.stack = [(None, "", -1)]
             instance._source = (None, "", -1)
+            instance.ledger_cleanup_queue = []
             _sparkle_context.set(instance)
             return instance
 
-    def push(self, essence, sparkle):
+    def push(self, liquid, sparkle):
         """
         Pushes a new execution frame onto the stack.
 
         note: also push id for when the tonic finished before requesting the data
 
         Args:
-            essence: The object instance context.
+            liquid: The object instance context.
             sparkle (str): The name of the action/method being invoked.
         """
-        self.stack.append((essence, sparkle, essence.id))
+        # Check for the thread-specific flag dynamically set by the Formula or Distiller
+        if getattr(self, 'trace_sync_calls', False):
+            if sparkle in ['__init__', '__init_sb__']:
+                self._inject_to_distiller(liquid, sparkle)
+
+        self.stack.append((liquid, sparkle, liquid.id if liquid else -1))
+
+    def _inject_to_distiller(self, instance, sparkle_name):
+        # If the catalyst is ready, inject directly
+        if hasattr(self, 'catalyst') and hasattr(self.catalyst, 'inject_sync_trace'):
+            self.catalyst.inject_sync_trace(
+                instance,
+                sparkle_name,
+                self.get_stack()
+            )
+        # If no catalyst is present yet, use the early buffer
+        elif hasattr(self, 'early_sync_traces'):
+            self.early_sync_traces.append((
+                instance,
+                sparkle_name,
+                self.get_stack()
+            ))
+
+
 
     def pop(self):
         """Removes the top execution frame from the stack."""
@@ -79,11 +103,12 @@ class ttSparkleStack:
         return self.stack[pos][0]
 
     def get_tonic_name(self, pos=-1):
-        essence = self.stack[pos][0]
-        return essence.name if essence else ""
+        tonic = self.stack[pos][0]
+        return tonic.name if tonic else ""
 
     def get_sparkle_name(self, pos=-1):
         return self.stack[pos][1]
+
 
     @property
     def source(self):

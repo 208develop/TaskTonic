@@ -17,7 +17,7 @@ class UdpSocketHandler(ttTonic):
         ledger = ttLedger()
 
         # REQUEST THE SERVICE
-        srv = ledger.get_service_essence('networking_selector_service')
+        srv = ledger.get_service_by_name('networking_selector_service')
         if not srv:
             srv = SelectorService(log_mode=ttLog.QUIET)
 

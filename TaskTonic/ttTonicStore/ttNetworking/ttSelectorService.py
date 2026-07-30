@@ -94,6 +94,8 @@ class SelectorService(ttCatalyst):
             try:
                 # Block efficiently at the OS level
                 events = self.selector.select(timeout=next_timer_expire)
+
+                sp_stck.push(self, 'os_network_event')
                 for key, mask in events:
                     sock = key.fileobj
                     mode, rd_sparkle, wr_sparkle = key.data
@@ -131,6 +133,7 @@ class SelectorService(ttCatalyst):
                         conn, addr = sock.accept()
                         conn.setblocking(False)
                         rd_sparkle(conn, addr)
+                sp_stck.pop()
 
             except TimeoutError:
                 pass

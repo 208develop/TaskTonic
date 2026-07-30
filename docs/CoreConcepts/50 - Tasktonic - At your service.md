@@ -155,7 +155,7 @@ Services feature a unique, automated cleanup mechanism tied to their active user
 
 ### The Circular Dependency Problem
 
-If services blindly wait for their `service_bases` (clients) to drop to zero before shutting down, System Services can easily form circular deadlocks. For instance, Service A uses Service B, and Service B uses Service A. Neither will ever reach zero clients, creating "zombies" in the Ledger that prevent the application from shutting down cleanly.
+If services blindly wait for their `servicing_bases` (clients) to drop to zero before shutting down, System Services can easily form circular deadlocks. For instance, Service A uses Service B, and Service B uses Service A. Neither will ever reach zero clients, creating "zombies" in the Ledger that prevent the application from shutting down cleanly.
 
 ### The Solution: Service Dependency Tracing
 
@@ -171,7 +171,7 @@ When a consumer Tonic ends its lifecycle and calls `finish()`, a top-down cascad
 
 1. **Notification:** The finishing consumer notifies the Services it used that it is disconnecting.
   
-2. **De-registration:** The Service intercepts this and removes the consumer from its unique `service_bases` Set.
+2. **De-registration:** The Service intercepts this and removes the consumer from its unique `servicing_bases` Set.
   
 3. **Smart Teardown Check:** The Service runs the internal system sparkle `_ttss__on_service_base_removed()`. Instead of simply counting the list length, it iterates over the remaining clients and checks their tags.
   

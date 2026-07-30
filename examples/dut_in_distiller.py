@@ -50,6 +50,8 @@ dut.ttsc__start_timer()
 
 distiller.stat_print(distiller.sparkle( timeout=5, till_state_in='wait_on_timer'), dut.id)
 distiller.stat_print(distiller.sparkle( timeout=5, till_sparkle_in='ttse__on_timer'), dut.id)
+
+dut.finish()
 distiller.stat_print(distiller.sparkle( timeout=3))
 
 print('finishing')

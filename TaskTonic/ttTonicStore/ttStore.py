@@ -12,7 +12,7 @@ class ttStore(ttTonic, Store):
     """
 
     # Determines service name in ttEssenceMeta logic
-    _tt_is_service = 'store'
+    _tt_is_service = True
 
     def __init__(self, *args, **kwargs):
         ttTonic.__init__(self, *args, **kwargs)

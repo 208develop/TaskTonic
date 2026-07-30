@@ -19,7 +19,7 @@ class DummySocketTonic(ttTonic):
         from TaskTonic import ttLedger
         ledger = ttLedger()
 
-        self.selector = ledger.get_service_essence('selector_handling_service')
+        self.selector = ledger.get_service_by_name('selector_handling_service')
         if not self.selector:
             self.selector = SelectorService()
 
