@@ -53,3 +53,33 @@ and redesign of the `Store` for smart central data and state distribution.
 
 ### Fixed
 - The .finish() (ttsc__finish() procedure was not working correctly.
+
+## [0.2.4] - 2026-08-22
+
+### New
+- **ttConnect module:** New and updated networking modules, nicely build with layers and clear building rules.
+  (now contains http server and sessions, http post/get client)
+- [`ttTimer`] You can add a marker to a timer, to identify it in the event sparkle. Use marker as a dict
+- **Non-critical Infusions:** Pure liquids like timers (and other configurable background tasks) 
+no longer unintentionally keep a parent tonic alive. A parent now finishes automatically and safely 
+if only non-critical infusions remain running. Mark a liquid, or tonic as non-critical with 
+`_tt_non_critical_infusion=True` (default True for liquid, False for Tonics and above)
+- **Crucial Infusions:** Added the `mark_crucial(infusion)` method.
+This enforces a strict vertical dependency: if the child stops, the parent stops immediately 
+(ideal for the L1/L2/L3 network stack).
+
+### Changed
+- Optimised AI integration (see [tasktonic.dev - ai page](http//tasktonic.dev/Integrate%20TaskTonic%20in%20your%20AI.html) )
+
+### Fixed
+- [`ttTonic`] In the init fase of the tonic your able to call sparkles. 
+If this happens in its own catalyst (thread) this could lead to sparkle execution before `ttse__on_start()`
+Also, when the sparkle was called from un other catalyst, this could lead to crashes.
+A queue gatekeeper on the tonics catalyst queue prevents this.
+- [`ttTonic`] Finishing a tonic brings the tonic to `state = -1` 
+to make sure `ttse__on_exit` is called. But on_exit was not called after `finish{}`. This is fixed now.
+- [`ttLogger`] marked as `_tt_non_critical_infusion = True`
+- [`Store`] When getting the children in a store items are alphabetically sorted.
+However, this is a problem when a store list is used (#1,#10,#2, etc). Fixed now.
+
+

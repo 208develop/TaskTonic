@@ -265,8 +265,8 @@ class ttLedger:
                     s += sdumptonic(i, t, ' | ' + indent)
             return s
 
-        from .ttTonic import ttTonic
-        from .ttLiquid import ttLiquid, ttFinishedLiquid
+
+        from .ttLiquid import ttLiquid
         s = 'Ledger dump'
 
         # Changed from iterating list to iterating dict values
@@ -274,8 +274,6 @@ class ttLedger:
             if isinstance(t, ttLiquid):
                 if t.base is None:
                     s += sdumptonic(t, None, ' - ')
-            elif isinstance(t, ttFinishedLiquid):
-                s += f'\n - {t.id:02d}[{t.name}] <COMPLETED>'
             elif isinstance(t, self.Reservation):
                 s += f'\n - <RESERVATION> {t.id:02d}[{t.name}]'
 

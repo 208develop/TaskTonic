@@ -2,7 +2,7 @@
 # Class: ttStore (TaskTonic Service Wrapper)
 # ------------------------------------------------------------------------------
 
-from ..ttTonic import ttTonic
+from TaskTonic import ttTonic, ttTimerSingleShot
 from ..internals.Store import Store, Item
 
 class ttStore(ttTonic, Store):
@@ -22,12 +22,7 @@ class ttStore(ttTonic, Store):
         """Called every time the service is requested/accessed via ledger."""
         pass
 
-    def ttse__on_service_base_removed(self, removed_base_id, bases_left):
-        srv_rmvd = self.ledger.get_tonic_by_id(removed_base_id)
-        if srv_rmvd:
-            self.unsubscribe(srv_rmvd)
-
-    def ttsc__finish(self):
-        super().ttsc__finish()
-
+    def ttse__on_remove_service_base(self, base):
+        if base:
+            self.unsubscribe(base)
 

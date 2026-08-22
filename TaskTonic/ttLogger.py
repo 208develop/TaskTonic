@@ -63,15 +63,16 @@ class ttLogOff(ttLiquid):
 
 class ttLogService(ttCatalyst):
     _tt_is_service = 'tt_log_service'
-    _tt_base_essence = True
+    _tt_base_liquid = True
     _tt_force_log_mode = ttLog.STEALTH
+    _tt_non_critical_infusion = True
+    _tt_auto_finish_without_infusions = False
 
     def __init__(self, dont_start_yet=False):
         super().__init__(dont_start_yet=dont_start_yet)
 
-    # def _ttss__main_catalyst_finished(self):
-    #     if set(self.servicing_bases).issubset(self.infusions):
-    #         self.finish()
+    def _ttss__main_catalyst_finished(self):
+        self.finish()
 
     def put_log(self, log):
         pass

@@ -874,18 +874,25 @@ class Store:
             self.set_value(new_path, None)
             return self.at(new_path)
 
+    def _natural_sort_key(self, key: str):
+        """Helper to properly sort strings containing TaskTonic list indices like '#2' and '#10'."""
+        return [
+            int(t[1:]) if t.startswith('#') and t[1:].isdigit() else t.lower()
+            for t in re.split(r'(#\d+)', key)
+        ]
+
     def get_children_keys(self, path: str) -> List[str]:
         resolved_path = self._resolve_deep_path(path.strip("/"))
         with self._lock:
             if resolved_path in self._storage:
-                return sorted(list(self._storage[resolved_path]["children"]))
+                return sorted(list(self._storage[resolved_path]["children"]), key=self._natural_sort_key)
             return []
 
     def get_subtree(self, base_path: str) -> DumpData:
         clean_base = base_path.strip("/")
         result = []
         with self._lock:
-            for path in sorted(self._storage.keys()):
+            for path in sorted(self._storage.keys(), key=self._natural_sort_key):
                 if clean_base and len(path) < len(clean_base):
                     continue
                 if path not in self._storage:

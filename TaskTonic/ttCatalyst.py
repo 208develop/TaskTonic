@@ -131,22 +131,32 @@ class ttCatalyst(ttTonic):
         """
         A system-level sparkle called by a Tonic when it has completed its
         lifecycle and is shutting down.
-
-        If this is the last active Tonic, the Catalyst will initiate its own
-        shutdown sequence.
-
-        :param tonic_id: The Tonic instance that has finished.
         """
         if tonic_id in self.tonics_sparkling:
             self.tonics_sparkling.remove(tonic_id)
 
-        # print(f"Tonic {tonic_id} has been removed from Catalyst. (left {self.tonics_sparkling})")
-        # self.log(f"Tonic {tonic_id} has been removed from Catalyst. (left {self.tonics_sparkling})")
+        # 1. Respect the GC flag: is this Catalyst allowed to auto-finish at all?
+        if not getattr(self, '_tt_auto_finish_without_infusions', True):
+            return
 
-        # If there are no more active tonics, or active tonics used by catalyst, the catalyst's job is done.
+        # 2. Are there any external tonics (guests) left on this Catalyst?
         infusion_ids = {i.id for i in self.infusions}
-        if set(self.tonics_sparkling).issubset(infusion_ids):
-            self.finish()
+        infusion_ids.add(self.id)
+        external_tonics = set(self.tonics_sparkling) - infusion_ids
+
+        if external_tonics:
+            return  # Guests are still running, stay alive
+
+        # 3. Only own infusions are left. Are they all non-critical background tasks?
+        # We MUST check this here. If we skip this, the Catalyst will shut down
+        # as soon as the last guest leaves, killing any running critical infusions!
+        for infusion in self.infusions:
+            if infusion.id in self.tonics_sparkling:
+                if not getattr(infusion, '_tt_non_critical_infusion', False):
+                    return  # Critical infusion found, stay alive
+
+        # 4. No guests left, and only non-critical infusions remain.
+        self.finish()
 
     def _ttss__main_catalyst_finished(self):
         # Default: Stop when main catalyst is finished. You can override this method for other behavior
@@ -154,6 +164,5 @@ class ttCatalyst(ttTonic):
         self.finish()
 
     def _ttss__on_completion(self):
-        print(f'Catalyst[{self.name}] completed')
         self.sparkling = False
         super()._ttss__on_completion()

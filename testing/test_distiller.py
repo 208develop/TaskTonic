@@ -111,9 +111,13 @@ def test_dut_flow_with_timer():
     # Finish
     dut.ttsc__dut_finish()
     status = distiller.sparkle(timeout=0.5)
+    print(ledger.sdump())
+    print(distiller.stat_print(status))
+
     assert 'catalyst finished' in status['stop_condition']
 
-    distiller.finish_distiller()
+
+    distiller.teardown_test_environment()
 
 
 # ==============================================================================
@@ -196,7 +200,7 @@ def test_advanced_distiller_contracts():
         }
     })
 
-    assert 'contract_met' in trace2['stop_condition']
+    assert 'contract_met' in trace3['stop_condition']
     assert dev_slow.cycle_count == 1
 
     # Cleanup

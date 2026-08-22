@@ -1,164 +1,161 @@
-import os, re
+import os
 from pathlib import Path
 
 """
-This script wil put the whole source and documentation in a single .md file (ttContext.md)
-Ideal for making AI models (like NotebookLM) awair of the project by uploading one file.
+This script generates an AI-optimized SDK folder for TaskTonic consumers.
+It also automatically generates the local .windsurfrules and .clinerules files 
+for AI IDE agents (like Cascade and Roo-Code) in the project root.
 """
 
+# --- CONFIGURATION ---
+GENERATE_ROOT_RULES = True
+GENERATE_AI_SDK = True
 
-def create_project_summary(root_dir, output_file, intro_text=""):
+# Centralized rules content to keep local IDEs and web SDK perfectly synchronized.
+RULES_CONTENT = \
+    """# TaskTonic Framework - AI Coding Guidelines & System Rules
+    
+    ## 1. Core Framework Identity & Documentation
+    You are coding in the TaskTonic concurrency framework.
+    * **Consult the Docs:** For deeper architectural understanding, component details, 
+      and syntax, always refer to `api.md`.
+    * **Consult the Examples:** Before implementing complex logic, always check `examples.md` 
+      for reference implementations.
+    
+    ## 2. The "Sparkling" Mental Model (Crucial)
+    You MUST shift your mindset from traditional procedural or async Python:
+    * **FIFO Queuing:** Calling a sparkle method (e.g., `self.ttsc__do_work()`) does NOT execute it 
+      immediately. It places a work order in a FIFO queue. The Catalyst executes these sequentially.
+    * **Atomic Execution:** Code is executed in small, atomic, non-interruptible units called "Sparkles". 
+      Within the same Catalyst, a Sparkle is NEVER interrupted. 
+    * **No Locks Needed:** Because execution is atomic and sequential within a Catalyst, `threading.Lock` 
+      is completely unnecessary and forbidden. Avoid sharing mutable data across different Catalysts.
+    * **No traditional Async:** NEVER use `asyncio` or `await` in user application code. 
+    * **No Sleeping:** NEVER block threads with `time.sleep()` or heavy while-loops. 
+      Use `ttTimer` components instead.
+    * **Heavy CPU Tasks:** Chunk them into smaller Sparkles using iterators, or spawn a dedicated 
+      `ttCatalyst` that runs in its own thread.
+    
+    ## 3. Naming Conventions (The Auto-Router)
+    TaskTonic uses introspection to route methods. You MUST use these exact prefixes:
+    * `ttsc__<name>`: Command (Public request for an action).
+    * `ttse__<name>`: Event (Reactive trigger, e.g., timer, network data).
+    * `tts__<name>`: Internal (Private logic chunking).
+    * `_ttss__<name>`: System (Lifecycle hooks, do not use for app logic).
+    * `ttqt__<name>` / `tttk__<name>`: UI binding sparkles.
+    
+    ## 4. The State Machine Paradigm
+    Every `ttTonic` is a built-in state machine.
+    * **Transitioning:** Use `self.to_state('state_name')` to change states. 
+      NEVER use boolean flags for flow control.
+    * **State-Bound Sparkles:** Prefix sparkles with the state to isolate logic. Format: `ttse_<state>__<name>`.
+    * **Entry/Exit Events:** Utilize `ttse_<state>__on_enter(self)` and `ttse_<state>__on_exit(self)`.
+    * **Exception:** Don't use state machines if you strictly don't need them.
+    
+    ## 5. Lifecycle & Timers
+    * **Startup:** Use `ttse__on_start(self)` as the entry point after initialization.
+    * **Timers:** Use `ttTimerSingleShot`, `ttTimerRepeat`, etc. NEVER specify a callback manually. 
+      Rely on automatic `sparkle_back` routing.
+    * **Shutdown:** ALWAYS use `self.ttsc__finish()` to stop a Tonic gracefully. 
+      Perform cleanup in `ttse__on_finished(self)`.
+    
+    ## 6. Shared Data (The ttStore)
+    * Use `ttStore` and `Item` objects for reactive, shared state and data.
+    * Leverage `StoreLink` for alias trees and `*` or `**` for wildcard subscriptions.
+    
+    ## 7. Strict Code Formatting
+    * **Language:** All code, variables, comments, and logs MUST be in English.
+    * **Line Length Limit:** Enforce a strict maximum line length of 120 characters.
+    * **If-Statement Syntax:** NEVER place execution statements on the same line after an 'if' colon. 
+      The executed statement MUST be placed on a new, appropriately indented line.
     """
-    Consolidates project files into one Markdown file with progress tracking.
+
+
+def write_rules_file(output_path):
     """
-    exclude_dirs = {'.git', '.github', '__pycache__', 'venv', '.venv', '.idea', '.vscode',
-                    'node_modules', '.pytest_cache', 'TaskTonic.egg-info', 'build', 'dist'}
-    exclude_files = {Path(__file__).name, output_file, 'mkdocs.yml', 'py_to_test_stuf_and_trow_away.py'}
-    valid_extensions = {'.py', '.md', '.json', '.yaml', '.yml', '.toml', '.ini', '.txt'}
+    Writes the centralized rules content to the specified path.
+    """
+    try:
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write(RULES_CONTENT)
+        print(f"  + Generated rules file: {output_path}")
+    except Exception as e:
+        print(f"  ! Error writing rules to {output_path}: {e}")
 
-    sensitive_patterns = [
-        r"(?i)(password|passwd|pwd)\s*[:=]\s*['\"].+['\"]",
-        r"(?i)(api_key|apikey|secret|token)\s*[:=]\s*['\"].+['\"]",
-        r"(?i)bearer\s+[a-zA-Z0-9\-\._~+/]+=*",
-    ]
 
-    redaction_log = []
+def bundle_directory(root_dir, target_folder, output_filepath):
+    """
+    Bundles all text-based files from a specific target folder into a single markdown file.
+    """
+    target_dir = os.path.join(root_dir, target_folder)
+
+    if not os.path.exists(target_dir):
+        print(f"  ! Directory '{target_folder}' not found. Skipping.")
+        return
+
+    exclude_dirs = {'.pytest_cache', '__pycache__'}
+    valid_extensions = {'.py', '.md', '.txt'}
     processed_count = 0
 
-    def redact_sensitive_info(content, file_path):
-        new_content = content
-        for pattern in sensitive_patterns:
-            matches = re.findall(pattern, new_content)
-            if matches:
-                for match in matches:
-                    redaction_log.append(f"File: {file_path} - Match found: '{match[:20]}...'")
-                new_content = re.sub(pattern, "[REDACTED: Sensitive information removed]", new_content)
-        return new_content
+    try:
+        with open(output_filepath, 'w', encoding='utf-8') as outfile:
+            outfile.write(f"# TaskTonic {target_folder.capitalize()}\n\n")
 
-    print(f"--- Starting Scan in: {root_dir} ---")
+            for root, dirs, files in os.walk(target_dir):
+                dirs[:] = [d for d in dirs if d not in exclude_dirs]
 
-    with open(output_file, 'w', encoding='utf-8') as outfile:
-        # 1. Introduction
-        if intro_text:
-            outfile.write("# Introduction\n")
-            outfile.write(f"{intro_text}\n\n")
-            outfile.write("---\n\n")
+                for file in files:
+                    if any(file.endswith(ext) for ext in valid_extensions):
+                        file_path = os.path.join(root, file)
+                        relative_path = os.path.relpath(file_path, root_dir)
 
-        # 2. Directory Structure
-        print("[1/2] Generating directory tree...")
-        outfile.write("# Project Structure\n\n")
-        outfile.write("```text\n")
-        for root, dirs, files in os.walk(root_dir):
-            dirs[:] = [d for d in dirs if d not in exclude_dirs]
-            level = root.replace(root_dir, '').count(os.sep)
-            indent = ' ' * 4 * level
-            outfile.write(f"{indent}{os.path.basename(root)}/\n")
-            sub_indent = ' ' * 4 * (level + 1)
-            for f in files:
-                if any(f.endswith(ext) for ext in valid_extensions):
-                    outfile.write(f"{sub_indent}{f}\n")
-        outfile.write("```\n\n---\n\n")
+                        outfile.write(f"## `File: {relative_path}`\n")
+                        ext = os.path.splitext(file)[1][1:].lower()
+                        syntax = "python" if ext == "py" else "markdown"
 
-        # 3. File Contents
-        print("[2/2] Processing file contents:")
-        outfile.write("# File Contents\n\n")
-        for root, dirs, files in os.walk(root_dir):
-            dirs[:] = [d for d in dirs if d not in exclude_dirs]
+                        if syntax != 'markdown':
+                            outfile.write(f"```{syntax}\n")
 
-            # Print current directory being scanned to terminal
-            relative_root = os.path.relpath(root, root_dir)
-            if relative_root != ".":
-                print(f"  Scanning folder: {relative_root}")
-
-            for file in files:
-                if any(file.endswith(ext) for ext in valid_extensions) and file not in exclude_files:
-                    file_path = os.path.join(root, file)
-                    relative_path = os.path.relpath(file_path, root_dir)
-
-                    print(f"    + Adding file: {relative_path}")
-                    outfile.write(f"## `File: {relative_path}`\n")
-
-                    ext = os.path.splitext(file)[1][1:].lower()
-                    syntax_map = {
-                        'py': 'python', 'md': 'markdown', 'json': 'json',
-                        'yaml': 'yaml', 'yml': 'yaml', 'toml': 'toml', 'ini': 'ini'
-                    }
-                    syntax = syntax_map.get(ext, "text")
-
-                    if syntax != 'markdown': outfile.write(f"```{syntax}\n")
-                    try:
                         with open(file_path, 'r', encoding='utf-8') as f_content:
-                            raw_content = f_content.read()
-                            safe_content = redact_sensitive_info(raw_content, relative_path)
-                            outfile.write(safe_content)
-                            processed_count += 1
-                    except Exception as e:
-                        print(f"    ! Error reading {relative_path}: {e}")
-                        outfile.write(f"Error reading file: {e}")
-                    if syntax != 'markdown': outfile.write("\n```\n\n")
+                            outfile.write(f_content.read())
 
-    # Add the Security Report to the top
-    if redaction_log:
-        print(f"--- Found {len(redaction_log)} sensitive items. Redacting... ---")
-        with open(output_file, 'r+', encoding='utf-8') as f:
-            content = f.read()
-            f.seek(0, 0)
-            log_header = "# Security Report (Redaction Log)\n"
-            log_header += f"> Action: {len(redaction_log)} items redacted for safety.\n\n"
-            for entry in redaction_log:
-                log_header += f"* {entry}\n"
-            log_header += "\n---\n\n"
-            f.write(log_header + content)
+                        if syntax != 'markdown':
+                            outfile.write("\n```\n\n")
+                        else:
+                            outfile.write("\n\n---\n\n")
 
-    print(f"\n--- Success! ---")
-    print(f"Total files processed: {processed_count}")
-    print(f"Output saved to: {output_file}")
+                        processed_count += 1
+
+        print(f"  + Bundled {processed_count} files into: {os.path.basename(output_filepath)}")
+
+    except Exception as e:
+        print(f"  ! Error bundling {target_folder}: {e}")
+
+
+def generate_ai_sdk(root_dir, output_dir):
+    """
+    Creates an AI SDK directory containing split context files.
+    """
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+
+    print(f"--- Generating AI SDK in: {output_dir} ---")
+    write_rules_file(os.path.join(output_dir, 'rules.md'))
+    bundle_directory(root_dir, 'docs', os.path.join(output_dir, 'api.md'))
+    bundle_directory(root_dir, 'examples', os.path.join(output_dir, 'examples.md'))
+    bundle_directory(root_dir, 'testing', os.path.join(output_dir, 'tests.md'))
+    print("--- AI SDK Generation Complete! ---\n")
 
 
 if __name__ == "__main__":
-    current_dir = os.getcwd()
-    output_name = "ttContext.md"
+    current_directory = os.getcwd()
 
-    project_intro = \
-        """
-        # System Prompt: TaskTonic Framework Assistant
-        
-        You are an expert Python developer specializing in the TaskTonic concurrency framework. Your goal is to help write, refactor, and debug TaskTonic applications. You must base all your code and architectural decisions strictly on the provided documentation and source code in `ttContext.md`.
-        
-        ## 1. Core Concepts
-        * **Tonic (`ttTonic`):** Stateful worker agent; places atomic work orders on a queue.
-        * **Sparkle:** Atomic, non-interruptible unit of work (a method).
-        * **Catalyst (`ttCatalyst`):** Execution engine; pulls Sparkles from the queue sequentially.
-        * **Formula (`ttFormula`):** Entry point; configures the app and initializes Tonics.
-        * **State Machine:** Built-in transitions via `self.to_state('state_name')`.
-        * **Services:** Smart Singletons defined by `_tt_is_service`. They automatically perform application-level garbage collection and shut down when their last registered client finishes.
-        * **Distiller:** (`ttDistiller`): Analytical testing engine featuring advanced state-tracking, probe-monitoring via OR/AND logic contracts, and automated Markdown reporting.
-        
-        ## 2. Naming Conventions & Syntax Reference
-        
-        | Prefix | Type | Role |
-        | :--- | :--- | :--- |
-        | `ttsc__` | Command | Public request for an action |
-        | `ttse__` | Event | Reactive trigger (e.g., timer, init) |
-        | `tts__`  | Internal | Private logic for chunking tasks |
-        | `_ttss__`| System | Lifecycle hooks |
-        | `<prefix_<state>__<name>` | State-bound | `prefix_state__name` (e.g., `ttsc_idle__start`) |
-        | `ttqt__` | Specials | Use special sparkle when integrating a module (like PySide6)  |
-        
-        ## 3. Framework Best Practices (Must-Follow)
-        
-        | Category | Rule |
-        | :--- | :--- |
-        | **Concurrency** | NEVER block threads (`time.sleep`, heavy loops). Use `ttTimer` instead. |
-        | **Concurrency** | NO `asyncio`, `await`, or `threading.Lock` in user application code. TaskTonic is natively safe. |
-        | **Concurrency** | If true multi-threading is required, spawn a dedicated ttCatalyst that runs in its own thread. Use this for blocking system calls or heavy CPU-bound tasks to keep the Main Catalyst responsive. |
-        | **Data** | Use `ttStore` and `Item` objects for reactive, shared state and data. Leverage `StoreLink` for alias trees and `*` or `**` for MQTT-style wildcard subscriptions.|
-        | **State depending** | Use state machine transitions via `self.to_state('state_name')`, not all kinds of flags |
-        | **State depending** | Don't se state machines when you don't need them, there not mandatory |
-        | **Performance** | Chunk heavy CPU tasks into smaller Sparkles using iterators. |
-        | **Code Style** | English only (variables, methods, comments, logs). |
-        | **Formatting** | Line length: Strictly under 120 characters. |
-        
-        Analyze the documentation carefully. Ensure all solutions heavily utilize Sparkle naming conventions, state machine transitions, and proper lifecycle management (e.g., `self.finish()`, `ttse__on_start`).
-        """
-    create_project_summary(current_dir, output_name, project_intro)
+    if GENERATE_ROOT_RULES:
+        print("--- Generating AI agent rules in project root ---")
+        write_rules_file(os.path.join(current_directory, '.windsurfrules'))
+        write_rules_file(os.path.join(current_directory, '.clinerules'))
+        print("--- Root rules generation complete! ---\n")
+
+    if GENERATE_AI_SDK:
+        sdk_directory = os.path.join(current_directory, "ai_sdk")
+        generate_ai_sdk(current_directory, sdk_directory)

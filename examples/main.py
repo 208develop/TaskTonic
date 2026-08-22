@@ -4,7 +4,7 @@ from TaskTonic.ttLoggers import ttScreenLogService
 
 class MyService(ttTonic):
     _tt_is_service = "my_service"
-    _tt_base_essence = True
+    _tt_base_liquid = True
 
 class MyProcess(ttTonic):
     def __init__(self, dup_at=0):

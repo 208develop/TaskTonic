@@ -69,8 +69,10 @@ class ttLiquid(metaclass=__ttLiquidMeta):
     lifecycle, context (parent), and subjects (children). It automatically
     registers itself with the central ttLedger upon creation to receive a unique ID.
     """
+    _tt_non_critical_infusion = True
 
 # -- LIFECYCLE CREATION -------------------------------------------------------------------------------
+    _crucial_infusions = None
 
     def __new__(cls, *args, **kwargs):
         """
@@ -333,6 +335,18 @@ class ttLiquid(metaclass=__ttLiquidMeta):
             return
         self.infusions.append(infusion)
 
+    def tt_mark_crucial(self, infusion):
+        """Marks a infusion as crucial. A finished crucial infusion will cause the liquid to finish.
+        """
+        if self._crucial_infusions is None:
+            # Creates instance-level list only when needed
+            self._crucial_infusions = [infusion]
+        else:
+            if infusion not in self._crucial_infusions:
+                self._crucial_infusions.append(infusion)
+
+        return infusion
+
     # -- LIFECYCLE FINISH ------------------------------------------------------------------------------
     '''
     Lifecycle finsh routines.
@@ -364,12 +378,31 @@ class ttLiquid(metaclass=__ttLiquidMeta):
         if infusion in self.infusions:
             self.infusions.remove(infusion)
 
-        if not self.infusions:
-            if self.life_cycle.isfinishing():
+        if self.life_cycle.isfinishing():
+            # when finishing, wait till all infusions are finished as instructed
+            if not self.infusions:
                 self.life_cycle = ttLC.FNS_FINISHING
                 self._ttss__complete()
-            else: #finish the liquid if al infusions stopped
-                self.finish()
+            return
+
+        # Check on finishing self
+        # - when crucial infusion
+        # - when auto finish without infusions is enabled
+        #   and removed infusion is not critical
+        #   and only non-critical infusions are left
+
+        if self._crucial_infusions and infusion in self._crucial_infusions:
+            self.finish()
+            return
+
+        if getattr(self, '_tt_auto_finish_without_infusions', True):
+            if getattr(infusion, '_tt_non_critical_infusion', False): return
+            for i in self.infusions:
+                if not getattr(i, '_tt_non_critical_infusion', False): return
+
+            self.finish()
+
+
 
     def _ttss__complete(self):
         if self.base:
@@ -381,8 +414,6 @@ class ttLiquid(metaclass=__ttLiquidMeta):
         self._completion()
 
     def _completion(self):
-
-
         self.log(lifecycle={'phase': 'finished'})
         self.ledger.unregister(self.id)
         self.life_cycle = ttLC.COMPLETED
@@ -446,6 +477,34 @@ class ttLiquid(metaclass=__ttLiquidMeta):
         # Purge the memory safely
         for key in keys_to_remove:
             self.__dict__.pop(key, None)
+
+    def __getattr__(self, name):
+        """
+        Fallback for missing attributes. In active state, normal behavior.
+        In detached state, it logs a warning and returns a DeadDrop instance for safety.
+        """
+        if self.__dict__.get('life_cycle') == ttLC.DETACHED:
+            from .ttSparkleStack import ttSparkleStack
+            sp_stck = ttSparkleStack()
+            calling = sp_stck.get_tonic()
+            source = f"{sp_stck.get_tonic_name()}.{sp_stck.get_sparkle_name()}"
+
+            msg = f"WARNING: Attribute '{name}' accessed on detached liquid {self.name} from {source}."
+
+            if calling:
+                if calling.life_cycle < ttLC._completed:
+                    if hasattr(calling, 'log'):
+                        calling.log(msg)
+                    if hasattr(calling, 'ttse__on_system_error'):
+                        calling.ttse__on_system_error(msg)
+
+            print(f'NOOP (getattr): {msg}')
+
+            # Return an initialized instance of the black-hole object
+            return _ttDeadDrop()
+
+        # If active, raise the standard Python error for missing attributes
+        raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{name}'")
 
     # fallback for tonic finish
     def ttsc__finish(self):
@@ -559,108 +618,74 @@ class ttLiquid(metaclass=__ttLiquidMeta):
 
 # ----------------------------------------------------------------------------------------------------------
 """
-    ttFinishedLiquid
-    ================
-    Acts as an 'immutable shell' for liquid objects that have completed their 
-    lifecycle. This class is designed to prevent dangling references and 
-    memory leaks within the TaskTonic framework.
+    ttDeadDrop & Liquid Detachment
+    ==============================
+    Replaces the former 'ttFinishedLiquid' shell with a more robust and
+    performant Null Object Pattern (Black-Hole Object).
+
+    When a ttLiquid completes its lifecycle, it undergoes a '_clean_up' process.
+    This process safely purges internal data from the instance's dictionary to 
+    prevent memory leaks, and sets the lifecycle status to DETACHED.
 
     Behavior:
-    - Memory Management: Once the liquid is finished, the original object should 
-      clear its internal data (big_data). This shell ensures that any residual 
-      references are neutralized.
-    - Fail-Fast: Any attempt to modify attributes results in an AttributeError.
-    - Safe-Access: Intercepts calls to methods defined in the 'sparkles' list. 
-      Instead of executing, it triggers a warning/error in the calling tonic 
-      via its logging or error handlers and returns a no-op.
-    - Idempotency: Always returns -1 for 'id', regardless of internal status.
+    - Memory Management: The original object remains, but its data is safely purged 
+      from its __dict__. Critical tracking attributes like 'id' (set to -1), 'name', 
+      and 'life_cycle' are retained for identification.
+    - Warning Generation: If a detached liquid is accessed for reading, its native 
+      __getattr__ intercepts the call, logs a warning to the calling tonic, and 
+      returns a ttDeadDrop instance instead of raising an AttributeError.
+    - Safe-Access (The Black-Hole): The ttDeadDrop object absorbs any subsequent 
+      method calls or chained attribute lookups (e.g., detached.config.get_port() ) 
+      without throwing TypeErrors or AttributeErrors. 
+    - Boolean Evaluation: A ttDeadDrop instance safely evaluates to False in boolean 
+      checks (e.g., 'if liquid.missing_data:').
 
     Usage:
-    Replace the active object with an instance of this class as soon as the 
-    lifecycle status is 'finished' to block unauthorized access to stale data.
-    
+    This class is instantiated and returned exclusively by ttLiquid.__getattr__ 
+    when the liquid is in a DETACHED state. It should not be instantiated manually.
 """
 
 
-class ttFinishedLiquid:
+class _ttDeadDrop:
     """
-    Acts as an 'immutable shell' for liquid objects that have completed their
-    lifecycle. Handles both pure Python objects and C++ (PySide6) objects gracefully.
+    A complete black-hole object used for finished liquids.
+    It completely absorbs method calls, attribute accesses, iterations,
+    and string formatting without crashing the framework.
     """
 
-    @staticmethod
-    def replacing(liquid):
-        if liquid.__dict__.get('lock_finished_liquid', False):
-            return
+    def __getattr__(self, name):
+        return self
 
-        if hasattr(liquid, '_log'):
-            liquid.log(close_log=True)
+    def __call__(self, *args, **kwargs):
+        return self
 
-        # secure critical parameters if present
-        name = getattr(liquid, 'name', None)
-        sparkles = getattr(liquid, 'sparkles', [])
+    def __bool__(self):
+        return False
 
-        # add sparkles/methods whitelist
-        sparkles.extend([
-            'ttsc__finish',
-            'finish',
-            'log',
-            '_execute_sparkle'
-        ])
+    def __enter__(self):
+        return self
 
-        # clear object
-        liquid.__dict__.clear()
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
 
-        # replace object (with fallback for C++/PySide6)
-        try:
-            liquid.__class__ = ttFinishedLiquid
-        except TypeError:
-            # Bind the class methods directly to this specific instance
-            liquid.is_locked = ttFinishedLiquid.is_locked.__get__(liquid)
-            liquid.__getattr__ = ttFinishedLiquid.__getattr__.__get__(liquid)
-            liquid.__setattr__ = ttFinishedLiquid.__setattr__.__get__(liquid)
-            liquid._noop = ttFinishedLiquid._noop.__get__(liquid)
+    def __str__(self):
+        return "<ttDeadDrop: Detached>"
 
-        # restore critical parameters
-        liquid.__dict__['id'] = -1
-        liquid.__dict__['life_cycle'] = ttLC.DETACHED
-        liquid.__dict__['name'] = name if name else '<finished: name not set>'
-        liquid.__dict__['sparkles'] = sparkles
+    def __repr__(self):
+        return "<ttDeadDrop: Detached>"
 
-        # lock initialization
-        liquid.__dict__['lock_finished_liquid'] = True
+    def __len__(self):
+        return 0
 
-    def is_locked(self):
-        return self.lock_finished_liquid if hasattr(self, 'lock_finished_liquid') else False
+    def __iter__(self):
+        # Return an empty iterator to safely bypass for-loops
+        yield from []
 
-    def __getattr__(self, attr):
-        if self.is_locked():
-            # Check the sparkles whitelist
-            if attr in self.sparkles:
-                from .ttSparkleStack import ttSparkleStack
-                sp_stck = ttSparkleStack()
-                calling = sp_stck.get_tonic()
+    def __getitem__(self, key):
+        return self
 
-                if calling and calling.life_cycle < ttLC._completed:
-                    if hasattr(calling, 'log'):
-                        calling.log(f"WARNING: {attr} called in finished liquid {self.name}.")
-
-                    if hasattr(calling, 'ttse__on_system_error'):
-                        calling.ttse__on_system_error(f"WARNING: {attr} called in finished liquid {self.name}.")
-
-                    print(f'NOOP: {attr}')
-
-                return self._noop
-
-            raise AttributeError(f"{attr} is not available in a finished liquid {self.name}.")
-        else:
-            return super().__getattribute__(attr)
+    def __setitem__(self, key, value):
+        pass
 
     def __setattr__(self, name, value):
-        if self.is_locked():
-            raise AttributeError(f"Setting {name} is not available in a finished liquid {self.name}.")
-        else:
-            return super().__setattr__(name, value)
-
-    def _noop(self, *args, **kwargs):
         pass

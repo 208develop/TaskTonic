@@ -43,6 +43,7 @@ class ttTonic(ttLiquid):
     types (ttsc, ttse, tts, _tts) are handled uniformly by placing a 'work order'
     on a queue, which is then processed by an external execution loop.
     """
+    _tt_non_critical_infusion = False
 
     def __init__(self, name=None, log_mode=None, catalyst=None):
         """
@@ -305,7 +306,7 @@ class ttTonic(ttLiquid):
 
         if not force_reenter and to_state == self.state: return
 
-        if self.life_cycle.isactive():
+        if self.life_cycle.isactive() or to_state==-1:
             if self.state >= 0:
                 self.catalyst._execute_extra_sparkle(self, self._direct_execute_ttse__on_exit)
             if to_state >= 0:
@@ -473,13 +474,15 @@ class ttTonic(ttLiquid):
             except AttributeError: pass
 
             # check if service has to finish
-            if base == self.base: self.finish()
+            if base == self.base:
+                self.finish()
             no_real_clients = True
             for sb in self.servicing_bases:
                 if hasattr(sb, '_tt_depending_services') and self.name in sb._tt_depending_services: continue
                 no_real_clients = False
                 break
-            if no_real_clients: self.finish()
+            if no_real_clients:
+                self.finish()
 
 
     def _ttss__on_infusion_completed(self, infusion):

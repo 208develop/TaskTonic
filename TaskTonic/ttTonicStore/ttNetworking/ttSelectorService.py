@@ -1,4 +1,4 @@
-# TaskTonic/ttTonicStore/ttNetworking/ttSelectorService.py
+# TaskTonic/ttTonicStore/ttNetworking/ttL0SelectorService.py
 
 from TaskTonic import ttCatalyst, ttSparkleStack
 import socket
@@ -29,7 +29,7 @@ class SelectorService(ttCatalyst):
     """
     # NEW SERVICE NAME to avoid conflicts with legacy code
     _tt_is_service = 'networking_selector_service'
-    _tt_root_context = True
+    _tt_base_liquid = True
 
     def __init__(self, *args, name=None, log_mode=None, **kwargs):
         super().__init__(name, log_mode, dont_start_yet=True)

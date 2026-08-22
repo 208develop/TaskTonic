@@ -12,7 +12,7 @@ class ttTimer(ttLiquid):
     """
     TIMER_PATTERN = re.compile(r"(tm|tmr|timer)_|_(tm|tmr|timer)")
 
-    def __init__(self, sparkle_back=None, **kwargs):
+    def __init__(self, sparkle_back=None, marker=None, **kwargs):
         from TaskTonic.ttLogger import ttLog
         super().__init__(**kwargs)
         if self.__class__ is ttTimer:
@@ -21,6 +21,7 @@ class ttTimer(ttLiquid):
 
         self.catalyst = self.base.catalyst
         self.sparkle_back = sparkle_back if sparkle_back is not None else self._handle_empty_sparkle_back
+        self.marker = marker
 
 
     def _handle_empty_sparkle_back(self, info):
@@ -88,6 +89,8 @@ class ttTimer(ttLiquid):
         if reference >= self.expire:
             sp_stck = ttSparkleStack()
             info = {'id': self.id, 'name': self.name}
+            if self.marker is not None:
+                info['marker'] = self.marker
 
             # Update the source explicitly for this timer execution
             sp_stck.source = (self, 'expired', self.id)
