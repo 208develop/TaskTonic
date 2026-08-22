@@ -39,6 +39,6 @@ nav:
       - Networking & Sockets: 'TheTonicStore/120 - TaskTonic - Networking and Sockets.md'
   - Under The Hood:
     - API Reference: 'UnderTheHood/200 - TaskTonic api reference.md'
-    - Dos and Don'ts: 'UnderTheHood/210 - TaskTonic Dos and Don'ts.md'
+    - Dos and Don'ts: "UnderTheHood/210 - TaskTonic Dos and Don'ts.md"
   - Integrate TaskTonic in your AI: 'ai_integration.md'
 #  - Tasting The Tonic: tasting-the-tonic.md

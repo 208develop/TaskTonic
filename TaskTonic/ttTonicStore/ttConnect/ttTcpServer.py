@@ -42,7 +42,7 @@ class ttTcpServer(ttTonic):
         self.listener = None
 
     def ttse__on_start(self):
-        self.log(f'Init {self.connection['role']} server: {self.connection['host']}:{self.connection['port']}')
+        self.log(f"Init {self.connection['role']} server: {self.connection['host']}:{self.connection['port']}")
         self.listener = ttL1TcpListener(connection=self.connection, on_new_sparkle=self.ttse__on_new_session)
 
     def ttse__on_new_session(self, connection):
