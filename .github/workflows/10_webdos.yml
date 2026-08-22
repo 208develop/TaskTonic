@@ -30,16 +30,19 @@ jobs:
       - name: Build site
         run: mkdocs build
 
-      - name: Copy ttContext.md to site
+      - name: Copy raw AI context to site
         run: |
-          echo "=== Checking if ttContext.md exists in root ==="
-          ls -la ttContext.md || echo "ttContext.md not found in root"
+          # Keep ttContext.md if you still want to serve the monolithic file
           echo "=== Creating assets directory if needed ==="
           mkdir -p site/assets
-          echo "=== Copying ttContext.md ==="
-          cp ttContext.md site/assets/ttContext.md
-          echo "=== Verifying copy ==="
-          ls -la site/assets/ttContext.md || echo "Copy failed"
+          cp ttContext.md site/assets/ttContext.md || echo "ttContext.md not found"
+          
+          # Copy the entire ai_sdk directory directly into the site root
+          echo "=== Copying AI SDK ==="
+          cp -r ai_sdk site/ai_sdk || echo "ai_sdk directory not found"
+          
+          echo "=== Verifying AI SDK copy ==="
+          ls -la site/ai_sdk || echo "Copy failed"
 
       - name: Add CNAME file
         run: echo "tasktonic.dev" > site/CNAME
@@ -48,8 +51,6 @@ jobs:
         run: |
           echo "=== Files in site directory ==="
           find site -type f
-          echo "=== Checking if ttContext.md exists ==="
-          ls -la site/assets/ || echo "assets directory not found"
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
@@ -58,3 +59,4 @@ jobs:
 
       - name: Deploy to GitHub Pages
         uses: actions/deploy-pages@v4
+        
