@@ -38,17 +38,20 @@ If you use a web-based AI, you must explicitly provide the framework rules to pr
 
 ### Claude (Anthropic)
 Claude excels at coding when using the **Projects** feature.
+
 1. Create a new Project in Claude.
 2. In the "Custom Instructions" for the project, paste the text snippet from the IDE section above.
 3. Download the four `.md` files from `https://tasktonic.dev/ai_sdk/` and upload them to the Project Knowledge base. Claude will now natively understand TaskTonic.
 
 ### ChatGPT (OpenAI)
 ChatGPT can browse the web to fetch documentation dynamically.
+
 1. Create a **Custom GPT** or use the **Custom Instructions** setting.
 2. Paste the text snippet from the IDE section above. 
 3. When asking complex questions, explicitly tell ChatGPT: *"Please read the TaskTonic examples from the URLs in my instructions before generating the code."*
 
 ### Gemini (Google)
+
 1. Create a **Gem** (if you have Advanced) or start a new chat.
 2. Provide the URLs to the SDK and ask Gemini to analyze them first, or copy-paste the contents of `rules.md` and `api.md` as your first prompt to establish the base knowledge.
 

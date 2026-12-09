@@ -1,5 +1,11 @@
-from .ttDistiller import ttDistiller, ttDistillerFormula
-from .ttStore import ttStore
+'''
+Deprecated!!!
+
+Replace modules from this directory to ttCraft (finals) or ttLab (experimentals)
+'''
+
+
+
 from .ttTimerScheduled import (ttTimerEveryYear, ttTimerEveryMonth, ttTimerEveryWeek, ttTimerEveryDay,
                                ttTimerEveryHour, ttTimerEveryMinute)
 

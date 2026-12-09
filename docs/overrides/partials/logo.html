@@ -1,0 +1,12 @@
+{% if config.theme.logo %}
+  <img
+    src="{{ config.theme.logo | url }}"
+    alt="TaskTonic"
+    class="tt-logo tt-logo--dark"
+  >
+  <img
+    src="{{ 'assets/logos/tasktonic-header-light.svg' | url }}"
+    alt="TaskTonic"
+    class="tt-logo tt-logo--light"
+  >
+{% endif %}

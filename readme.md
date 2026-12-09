@@ -1,3 +1,11 @@
+<p align="right">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/tasktonic-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logos/tasktonic-logo-light.svg">
+    <img alt="TaskTonic - Refreshing Python Concurrency" src="docs/assets/logos/tasktonic-logo-light.svg" width="520">
+  </picture>
+</p>
+
 # TaskTonic
 
 TaskTonic is a Python framework designed to manage application complexity through a unique, event-driven concurrency model.

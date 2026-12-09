@@ -88,7 +88,7 @@ TaskTonic/
                 ttUdpSockets.py
                 ttHttpSockets.py
             ttSyncStore/
-                _TaskTonic Distributed Store - Architecture and Implementation Plan.md
+                tasktonic Distributed Store - Architecture and Implementation Plan.md
                 __init__.py
                 ttPathCompressor.py
                 ttSyncMaster.py
@@ -105,7 +105,7 @@ TaskTonic/
         hello_world.py
         demo_scheduled_timers.py
         dut_in_distiller2.py
-        queue_bencmark_the_tasktonic_way.py
+        queue_bencmark_thetasktonic_way.py
         ui_tk_main.py
         StoreDemo.py
         networking_udp_with_wiz.py
@@ -2456,7 +2456,7 @@ if __name__ == '__main__':
 
 
 def generate_starter_file():
-    filename = "hello_tasktonic.py"
+    filename = "hellotasktonic.py"
 
     print("🍹 Welkom bij TaskTonic!")
 
@@ -6125,7 +6125,7 @@ class HttpClientHandler(TcpSocketHandler):
         return []
 ```
 
-## `File: TaskTonic\ttTonicStore\ttSyncStore\_TaskTonic Distributed Store - Architecture and Implementation Plan.md`
+## `File: TaskTonic\ttTonicStore\ttSyncStore\tasktonic Distributed Store - Architecture and Implementation Plan.md`
 # TaskTonic Distributed Store: Architecture & Implementation Plan
 
 ## Overview
@@ -7787,7 +7787,7 @@ print(ttLedger().sdump())
 
 ```
 
-## `File: examples\queue_bencmark_the_tasktonic_way.py`
+## `File: examples\queue_bencmark_thetasktonic_way.py`
 ```python
 import queue
 import time
@@ -8836,11 +8836,11 @@ class ToggleGreetingWidget(ttPysideWidget):
         self.to_state("tasktonic")
 
     # --- STATE: GREET ---
-    def ttse_tasktonic__on_enter(self):
+    def ttsetasktonic__on_enter(self):
         self.log('Set text to Hello TaskTonic')
         self.lbl_text.setText("Hello TaskTonic")
 
-    def ttqt_tasktonic__btn_toggle__clicked(self):
+    def ttqttasktonic__btn_toggle__clicked(self):
         self.to_state("world")
 
 
@@ -12041,12 +12041,12 @@ pip install tasktonic
 2. Read the Manuals:
 TaskTonic is powerful, but it requires a slightly different way of thinking. Before building massive applications, we highly recommend reading the core documentation located in the _documents folder of the repository. Understanding the ttCatalyst, the ttLedger, and the State Machine will save you hours of debugging later!
 3. Generate the Starter File:
-TaskTonic comes with a built-in generator. Run this command in your terminal to instantly create a hello_tasktonic.py file in your current directory:
+TaskTonic comes with a built-in generator. Run this command in your terminal to instantly create a hellotasktonic.py file in your current directory:
 python -m TaskTonic
 
 ## Step 2: The Recipe (Hello World)
-If you open the generated hello_tasktonic.py file, you will see the following code. This is a fully functioning, state-driven, concurrent application.
-You can run it directly by typing python hello_tasktonic.py.
+If you open the generated hellotasktonic.py file, you will see the following code. This is a fully functioning, state-driven, concurrent application.
+You can run it directly by typing python hellotasktonic.py.
 ```python
 from TaskTonic import *
 
@@ -14982,10 +14982,10 @@ class ToggleGreetingWidget(ttPysideWidget):
         self.to_state("tasktonic")
 
     # --- STATE: TASKTONIC ---
-    def ttse_tasktonic__on_enter(self):
+    def ttsetasktonic__on_enter(self):
         self.lbl_text.setText("Hello TaskTonic")
 
-    def ttqt_tasktonic__btn_toggle__clicked(self):
+    def ttqttasktonic__btn_toggle__clicked(self):
         self.to_state("world")
 
 
@@ -15031,4 +15031,4 @@ When you run the code above, a highly orchestrated sequence of events occurs sil
 1. **Initialization:** The `HelloPySideFormula` configures the application. It instantiates the `ttPyside6Ui` as the main engine, handing control over to the Qt event loop, while silently keeping the TaskTonic queues alive in the background.
 2. **State Bootstrapping:** When `ToggleGreetingWidget` starts, `self.to_state("world")` transitions the internal state machine. The framework detects this state change and automatically fires the `ttse_world__on_enter` Sparkle, which updates the label to "Hello World".
 3. **Late State Binding:** The magic happens when the user clicks the button. The `clicked` signal fires, but instead of executing logic directly, it places a work order on the Catalyst queue. When the engine pulls this order a millisecond later, it checks the *current* state of the Tonic. 
-4. **The Toggle:** Because the state is `world`, the framework routes the click strictly to `ttqt_world__btn_toggle__clicked`. This method changes the state to `tasktonic`. The next time the user clicks the button, the framework sees the new state and dynamically routes the execution to `ttqt_tasktonic__btn_toggle__clicked`, creating a perfect toggle loop without a single `if/else` statement evaluating the button's status.
+4. **The Toggle:** Because the state is `world`, the framework routes the click strictly to `ttqt_world__btn_toggle__clicked`. This method changes the state to `tasktonic`. The next time the user clicks the button, the framework sees the new state and dynamically routes the execution to `ttqttasktonic__btn_toggle__clicked`, creating a perfect toggle loop without a single `if/else` statement evaluating the button's status.

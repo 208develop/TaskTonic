@@ -1,21 +1,55 @@
 site_name: TaskTonic
-site_description: A Refreshing Approach to Python Concurrency
+site_url: https://tasktonic.dev
 repo_url: https://github.com/208develop/TaskTonic
 repo_name: 208develop/TaskTonic
 
-use_directory_urls: false
+exclude_docs: |
+  kladblok.md
+  OldCoreConcepts/
+  _In the future (or not)/
+  TheTonicStore/
 
 theme:
   name: material
+  logo: assets/logos/tasktonic-header-dark.svg # Added
+  favicon: assets/logos/tasktonic-icon.svg # Added
+  font: # Added (optional, matches logo typography)
+    text: Plus Jakarta Sans # Added
   palette:
-    primary: teal
-    accent: cyan
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
   features:
-    - navigation.tabs
-    - navigation.expand
+    - navigation.indexes
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+extra_css: # Added
+  - stylesheets/extra.css # Added
 
 markdown_extensions:
-  - pymdownx.highlight
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid
@@ -23,22 +57,37 @@ markdown_extensions:
           format: !!python/name:pymdownx.superfences.fence_code_format
 
 nav:
-  - Home: index.md
+  - Introduction: index.md
+
+
   - Core Concepts:
-      - The Introduction: 'CoreConcepts/10 - TaskTonic  - The introduction.md'
-      - Sparkling Programming: 'CoreConcepts/20 - TaskTonic - Sparkling Programming.md'
-      - The Liquid Lifecycle: 'CoreConcepts/20 - TaskTonic - The Liquid Lifecycle.md'
-      - Timers Without Waiting: 'CoreConcepts/30 - TaskTonic - Timers without waiting.md'
-      - Depending on State: 'CoreConcepts/40 - TaskTonic - Depending on your state.md'
-      - At Your Service: 'CoreConcepts/50 - Tasktonic - At your service.md'
-      - Active Data Store: 'CoreConcepts/60 - TaskTonic - Active data store.md'
-      - Understanding ttCatalyst: 'CoreConcepts/70 - TaskTonic - Understanding the ttCatalyst.md'
-      - Testing in ttDistiller: 'CoreConcepts/90 - TaskTonic - Testing in the ttDistiller.md'
-  - The Tonic Store:
-      - Building UIs -> PySide6 and TaskTonic: 'TheTonicStore/110 - TaskTonic - PySide UI the TaskTonic way.md'
-      - Networking & Sockets: 'TheTonicStore/120 - TaskTonic - Networking and Sockets.md'
-  - Under The Hood:
-    - API Reference: 'UnderTheHood/200 - TaskTonic api reference.md'
-    - Dos and Don'ts: "UnderTheHood/210 - TaskTonic Dos and Don'ts.md"
-  - Integrate TaskTonic in your AI: 'ai_integration.md'
-#  - Tasting The Tonic: tasting-the-tonic.md
+      - 1. Brewing Applications: core_concepts/tonics_formulas_lifecycle.md
+      - 2. Sparkling Programming: core_concepts/sparkling_programming.md
+      - 3. Timers Without Waiting: core_concepts/timers_without_waiting.md
+      - 4. State Machines: core_concepts/depending_on_your_state.md
+      - 5. At Your Service: core_concepts/at_your_service.md
+      - 6. Active Data Store: core_concepts/active_data_store.md
+      - 7. The ttCatalyst: core_concepts/understanding_ttcatalyst.md
+      - 8. Logging & Testing: core_concepts/logging_tracing_testing.md
+      - 9. Production & Threads: core_concepts/production_errors_external_threads.md
+  - Crafted Tonics:
+      - 1. TaskTonic & PySide6 Integration Guide: crafted_tonics/pyside_ui_the_tasktonic_way.md
+      - 2. TaskTonic Networking: crafted_tonics/networking_and_sockets.md
+  - API Reference: api_reference.md
+
+  - Quickstart: quickstart.md
+  - AI Integration: ai_integration.md
+
+  - Under the Hood:
+      - Architecture & Class Map: under_the_hood/framework_architecture_class_map.md
+      - Lifecycle & Init: under_the_hood/lifecycle_initialization.md
+      - Catalyst & Routing: under_the_hood/catalyst_engine_context_routing.md
+      - Distiller & Scenarios: under_the_hood/distiller_scenario_engine.md
+      - Living Architecture Blueprints:
+          - under_the_hood/traces/index.md
+          - 01. Single Tonic Lifecycle: under_the_hood/traces/01_tonic_lifecycle.md
+          - 02. Supervision Tree: under_the_hood/traces/02_supervision_tree.md
+          - 03. Multi-Client Service: under_the_hood/traces/03_service_lifecycle.md
+          - 04. 2D State Machines: under_the_hood/traces/04_state_machine_2d_layers.md
+          - 05. Reactive Store: under_the_hood/traces/05_store_reactive_pipeline.md
+          - 06. Placebo Testing: under_the_hood/traces/06_placebo_unit_testing.md

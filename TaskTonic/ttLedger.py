@@ -1,280 +1,496 @@
-from .ttSparkleStack import ttSparkleStack
-from . import ttLiquid, ttTonic
-from .internals.RWLock import RWLock
-from .internals.Store import Store
+# ttLedger.py
+import threading
+import time
+from .ttContext import ttContext
+from .internals import ttStore
 
 
 class ttLedger:
-    """A thread-safe singleton class that serves as the central registry for all ttEssence instances.
-
-    The Ledger is the authoritative source of truth for the state of the entire
-    system. It assigns unique IDs, stores records of all active essences, and
-    provides methods to look up essences by ID or name.
     """
-    _lock = RWLock()
+    A thread-safe singleton registry that acts as the single source of truth
+    for identity, topology, and service resolution in TaskTonic v0.3.
+    """
     _instance = None
-    _singleton_init_done = False
-
-    class Reservation(object):
-        def __init__(self, tid, name):
-            self.id = tid
-            self.name = name
+    _lock = threading.RLock()
+    _init_done = False
 
     def __new__(cls, *args, **kwargs):
         if cls._instance is None:
-            with cls._lock.write_access():
+            with cls._lock:
                 if cls._instance is None:
-                    cls._instance = super().__new__(cls, *args, **kwargs)
-                    cls._singleton_init_done = False
+                    cls._instance = super().__new__(cls)
         return cls._instance
 
     def __init__(self):
-        if self._singleton_init_done:
+        if self._init_done:
             return
 
-        with self._lock.write_access():
-            if self._singleton_init_done:
+        with self._lock:
+            if self._init_done:
                 return
 
-            # O(1) Data structures for high performance ID tracking
+            self.context = ttContext()
+
             self.tonics = {}
             self.tonic_by_name = {}
-            self.tonic_by_service = {}
-            self.formula = Store()
+            self.singletons = {}
+            self.services = {}
+            self.service_clients = {}
+            self.finishing_ids = set()
+            self.substitutions = {}
 
-            # ID Pool mechanics
-            self._next_id = 0
-            self._freed_ids = set()
-            self._needs_cleaning = False  # Flag to indicate that cleanup is needed, cleanup_queue is thread-local
+            self.base_map = {}
+            self.infusions_map = {}
+            self.crucial_infusions = set()
 
-            # init thread data, a data structure depending on active thread.
-            self._singleton_init_done = True
+            self._catalysts = {}
+            self.formula = ttStore()
 
-    def update_formula(self, formula, val=None):
-        """Updates the application's formula
+            self.distiller_mode = "off"
+            self.use_distiller = False
+            self.real_time = True
+            self._environment_brewed = False
 
-        :param formula: The application definition object, typically a DataShare
-                        instance containing configuration.
-        :type formula: str, Collection[Tuple[str, Any]] or Dict[str, Any]]
-        :param val: used if formula is a string to create a key, val pair
-        :type val: any, optional
+            self._next_id = 1
+            self._init_done = True
+
+    def register_substitution(self, target_cls, replacement_cls, forced_name=None):
+        """Registers a class substitution (e.g. replacing a real Tonic with a ttPlacebo)."""
+        with self._lock:
+            self.substitutions[target_cls] = (replacement_cls, forced_name)
+
+    def get_substitution(self, target_cls):
+        """Returns (replacement_cls, forced_name) if target_cls is substituted, else None."""
+        with self._lock:
+            return self.substitutions.get(target_cls)
+
+    def clear_substitutions(self):
+        """Removes all active class substitutions."""
+        with self._lock:
+            self.substitutions.clear()
+
+    def register_tonic(self, tonic, base=None, crucial=False, initial_client=None):
         """
-        self.formula.set(formula, val)
-
-    def _get_free_id(self):
-        """Returns the next available ID by either reusing a freed ID or incrementing the counter.
-        Caller must hold the write lock.
+        Atomically validates parent state, assigns an ID, stores the Tonic,
+        optionally marks it crucial, and builds the topology tree.
         """
-        if self._freed_ids:
-            return self._freed_ids.pop()
+        with self._lock:
+            if base is not None:
+                base_id = getattr(base, "id", None)
+                if (
+                    base_id not in self.tonics
+                    or base_id in self.finishing_ids
+                    or not base.life_cycle.is_in_use()
+                ):
+                    raise RuntimeError(
+                        f"Cannot register '{tonic.name}'. "
+                        f"Topology base '{base.name}' is tearing down."
+                    )
 
-        tid = self._next_id
-        self._next_id += 1
-        return tid
+            scope = tonic._resolved_flavor.get("scope", "").upper()
+            if scope and not tonic.name:
+                raise ValueError(f"Tonic must have a name in scope {scope}.")
 
-    def make_reservation(self, service_name=None):
-        with self._lock.write_access():
-            tid = self._get_free_id()
-            self.tonics[tid] = self.Reservation(tid, service_name)
+            tid = self._next_id
+            self._next_id += 1
 
-            if service_name is not None:
-                self.tonic_by_name[service_name] = self.tonics[tid]
+            self.tonics[tid] = tonic
 
-        return tid
+            if tonic.name:
+                self.tonic_by_name[tonic.name] = tonic
 
-    def check_reservation(self, reservation, raise_on_err=False):
-        if isinstance(reservation, str):
-            reservation = self.tonic_by_name.get(reservation, None)
-            if reservation is not None and isinstance(reservation, self.Reservation):
-                return reservation.id
-        elif isinstance(reservation, int) and reservation >= 0:
-            res_obj = self.tonics.get(reservation)
-            if isinstance(res_obj, self.Reservation):
-                return reservation
+            if scope == "SINGLETON":
+                self.singletons[tonic.name] = tonic
+            elif scope == "SERVICE":
+                self.services[tonic.name] = tonic
+                clients = set()
+                if initial_client is not None:
+                    c_id = getattr(initial_client, "id", None)
+                    if (
+                        c_id is not None
+                        and c_id in self.tonics
+                        and c_id not in self.finishing_ids
+                    ):
+                        clients.add(c_id)
+                self.service_clients[tid] = clients
 
-        if raise_on_err:
-            raise RuntimeError(f'ID "{reservation}" is not a reservation')
+            self.infusions_map[tid] = []
 
-        return None
-
-    def register(self, liquid, reservation=None):
-        """Registers a ttLiquid instance and assigns it a unique ID.
-
-        :param liquid: The ttLiquid instance to be registered.
-        :type liquid: ttLiquid
-
-        :raises TypeError: If `liquid` is not a ttLiquid instance
-        :return: The unique integer ID assigned to the liquid.
-        :rtype: int
-        """
-        from TaskTonic.ttLiquid import ttLiquid
-        if not isinstance(liquid, ttLiquid):
-            raise TypeError('liquid must be of type ttLiquid')
-
-        with self._lock.write_access():
-            if reservation is not None:
-                ess_id = self.check_reservation(reservation, raise_on_err=True)
+            if base is not None:
+                self.base_map[tid] = base.id
+                if base.id in self.infusions_map:
+                    self.infusions_map[base.id].append(tid)
+                if crucial:
+                    self.crucial_infusions.add(tid)
             else:
-                ess_id = self._get_free_id()
+                self.base_map[tid] = None
 
-            self.tonics[ess_id] = liquid
-            self.tonic_by_name[liquid.name] = liquid
+            return tid
 
-        return ess_id
-
-    def unregister(self, liquid):
-        """Unregisters a ttLiquid instance from the ledger and queues it for cleanup.
-
-        :param liquid: The ttLiquid instance to unregister.
-        :type liquid: ttLiquid
+    def mark_finishing(self, tonic):
         """
-        from TaskTonic import ttLiquid
-        if isinstance(liquid, (ttLiquid, self.Reservation)):
-            pass
-        elif isinstance(liquid, int):
-            # Check bounds via dictionary get instead of length
-            liquid_obj = self.tonics.get(liquid)
-            if liquid == -1 or liquid_obj is None:
-                raise RuntimeError(f"Id '{liquid}' not found to unregister")
-            liquid = liquid_obj
-        elif isinstance(liquid, str):
-            liquid = self.tonic_by_name[liquid]
-        else:
-            raise TypeError('essence must be of type ttEssence or int or str')
-
-        with self._lock.write_access():
-            stale_obj = self.tonics.pop(liquid.id, None)
-
-            if stale_obj is not None:
-                self._needs_cleaning = True
-                ttSparkleStack().ledger_cleanup_queue.append(stale_obj)
-                self._freed_ids.add(liquid.id)
-
-            self.tonic_by_name.pop(liquid.name, None)
-            liquid.id = -1
-
-    def cleanup_pending(self):
-        """ Checks if cleaning is needed. """
-        return bool(self._needs_cleaning)
-
-    def do_cleanup(self):
-        """Processes a single queued object for deferred cleanup to prevent blocking the execution loop.
-        Compacts ID space simultaneously. Designed to be called during system idle time.
+        Atomically marks a Tonic as FINISHING and evicts SINGLETON/SERVICE lookup
+        entries (with identity check) so new callers never bind to a dying instance.
         """
-        item_to_clean = None
+        with self._lock:
+            tid = getattr(tonic, "id", None)
+            if tid is None or tid not in self.tonics:
+                return
+            self.finishing_ids.add(tid)
 
-        with self._lock.write_access():
-            # 1. Grab exactly one item from the queue (FIFO)
-            cleanup_queue = ttSparkleStack().ledger_cleanup_queue
-            if cleanup_queue:
-                item_to_clean = cleanup_queue.pop(0)
+            scope = tonic._resolved_flavor.get("scope", "").upper()
+            if scope == "SINGLETON":
+                if self.singletons.get(tonic.name) is tonic:
+                    del self.singletons[tonic.name]
+            elif scope == "SERVICE":
+                if self.services.get(tonic.name) is tonic:
+                    del self.services[tonic.name]
 
-            # 2. Compact the ID space
-            if not self.tonics:
-                self._next_id = 0
-                self._freed_ids.clear()
-            else:
-                max_active_id = max(self.tonics.keys())
-                new_next_id = max_active_id + 1
-
-                if self._next_id > new_next_id:
-                    self._next_id = new_next_id
-                    self._freed_ids = {
-                        tid for tid in self._freed_ids
-                        if tid < new_next_id
-                    }
-
-        # 3. Execute the potentially slow clean_up method completely outside the lock
-        if item_to_clean is not None:
-            if hasattr(item_to_clean, '_clean_up'):
-                item_to_clean._clean_up()
-        else:
-            self._needs_cleaning = False
-
-
-    def get_id_by_name(self, name):
-        """Retrieves the ID of an liquid by its registered name.
-
-        :param name: The name of the liquid to find.
-        :type name: str
-        :return: The integer ID of the liquid, or -1 if not found.
-        :rtype: int
+    def try_mark_service_finishing_if_orphaned(self, tonic) -> bool:
         """
-        with self._lock.read_access():
-            ess = self.tonic_by_name.get(name, None)
-            if ess is not None:
-                return ess.id
-            return -1
+        Atomically checks that a SERVICE still has zero active clients AND marks it
+        FINISHING under a single lock, eliminating the orphan-vs-new-client race.
+        """
+        with self._lock:
+            tid = getattr(tonic, "id", None)
+            if tid is None or tid not in self.tonics or tid in self.finishing_ids:
+                return False
+            clients = self.service_clients.get(tid)
+            if clients is None or len(clients) > 0:
+                return False
+            self.finishing_ids.add(tid)
+            if self.services.get(tonic.name) is tonic:
+                del self.services[tonic.name]
+            return True
+
+    def get_and_bind_service(self, service_name, client_id=None):
+        """
+        Atomically retrieves an active SERVICE by name and binds client_id to it
+        under a single lock acquisition.
+        """
+        with self._lock:
+            srv = self.services.get(service_name)
+            if srv is None:
+                return None
+            if srv.id not in self.tonics or srv.id in self.finishing_ids:
+                return None
+            if (
+                client_id is not None
+                and client_id != srv.id
+                and client_id in self.tonics
+                and client_id not in self.finishing_ids
+            ):
+                self.service_clients[srv.id].add(client_id)
+            return srv
+
+    def bind_service_client(self, service_id, client_id) -> bool:
+        """
+        Binds an active client to an active service.
+        Returns True if both service and client are active and bound, False otherwise.
+        """
+        with self._lock:
+            if (
+                service_id in self.service_clients
+                and service_id in self.tonics
+                and service_id not in self.finishing_ids
+                and client_id is not None
+                and client_id != service_id
+                and client_id in self.tonics
+                and client_id not in self.finishing_ids
+            ):
+                self.service_clients[service_id].add(client_id)
+                return True
+            return False
+
+    def is_service_orphaned(self, service_id) -> bool:
+        """Returns True if the service is registered and currently has zero active clients."""
+        with self._lock:
+            clients = self.service_clients.get(service_id)
+            if clients is None:
+                return False
+            return len(clients) == 0
+
+    def mark_crucial(self, tonic_id) -> bool:
+        """
+        Marks an existing registered tonic as a crucial infusion.
+        Returns True if the tonic is still registered, False if it already finished.
+        """
+        with self._lock:
+            if tonic_id in self.tonics:
+                self.crucial_infusions.add(tonic_id)
+                return True
+            return False
+
+    def unregister_tonic(self, tonic_id):
+        """
+        Removes the Tonic and severs all links (with identity checks to avoid
+        clobbering a freshly created replacement with the same name).
+        Returns: (success, infusion_ids, base_id, was_crucial, affected_services, orphaned_services)
+        """
+        with self._lock:
+            affected_services = []
+            orphaned_services = []
+            for srv_id, clients in self.service_clients.items():
+                if tonic_id in clients:
+                    clients.discard(tonic_id)
+                    affected_services.append(srv_id)
+                    if len(clients) == 0:
+                        orphaned_services.append(srv_id)
+
+            tonic = self.tonics.pop(tonic_id, None)
+            self.finishing_ids.discard(tonic_id)
+
+            if tonic is None:
+                return False, [], None, False, [], []
+
+            if tonic.name and self.tonic_by_name.get(tonic.name) is tonic:
+                del self.tonic_by_name[tonic.name]
+
+            scope = tonic._resolved_flavor.get("scope", "").upper()
+            if scope == "SINGLETON":
+                if self.singletons.get(tonic.name) is tonic:
+                    del self.singletons[tonic.name]
+            elif scope == "SERVICE":
+                if self.services.get(tonic.name) is tonic:
+                    del self.services[tonic.name]
+                self.service_clients.pop(tonic_id, None)
+
+            base_id = self.base_map.pop(tonic_id, None)
+
+            was_crucial = tonic_id in self.crucial_infusions
+            self.crucial_infusions.discard(tonic_id)
+
+            if base_id is not None:
+                if base_id in self.infusions_map:
+                    if tonic_id in self.infusions_map[base_id]:
+                        self.infusions_map[base_id].remove(tonic_id)
+
+            infusions_ids = self.infusions_map.pop(tonic_id, [])
+
+            return True, infusions_ids, base_id, was_crucial, affected_services, orphaned_services
+
+    def get_singleton(self, service_name):
+        with self._lock:
+            inst = self.singletons.get(service_name)
+            if inst is not None and inst.id in self.finishing_ids:
+                return None
+            return inst
+
+    def get_service(self, service_name):
+        with self._lock:
+            inst = self.services.get(service_name)
+            if inst is not None and inst.id in self.finishing_ids:
+                return None
+            return inst
 
     def get_tonic_by_name(self, name):
-        """Retrieves a ttEssence instance by its registered name.
+        with self._lock:
+            return self.tonic_by_name.get(name)
 
-        :param name: The name of the liquid to retrieve.
-        :type name: str
-        :return: The ttEssence instance, or None if not found.
-        :rtype: ttEssence or None
+    def get_tonic_by_id(self, tid):
+        with self._lock:
+            return self.tonics.get(tid)
+
+    def register_catalyst(self, catalyst):
+        """Registers the catalyst using its name as the unique identifier."""
+        with self._lock:
+            self._catalysts[catalyst.name] = catalyst
+            return catalyst.name
+
+    def unregister_catalyst(self, cat_name, catalyst=None):
+        """Removes a Catalyst from the registry if it still matches 'catalyst' (when given)."""
+        with self._lock:
+            current = self._catalysts.get(cat_name)
+            if current is None:
+                return
+            if catalyst is not None and current is not catalyst:
+                return
+            del self._catalysts[cat_name]
+
+    def get_catalyst(self, name):
+        """Returns the catalyst if it is already registered, otherwise None."""
+        with self._lock:
+            return self._catalysts.get(name)
+
+    def get_all_catalysts(self):
+        """Returns a thread-safe snapshot list of all registered Catalysts."""
+        with self._lock:
+            return list(self._catalysts.values())
+
+    def get_all_tonics(self):
+        """Returns a thread-safe snapshot list of all registered Tonics."""
+        with self._lock:
+            return list(self.tonics.values())
+
+    def get_root_tonic_ids(self):
+        """Returns a thread-safe snapshot list of root Tonic IDs (base_id is None)."""
+        with self._lock:
+            return [tid for tid, base_id in self.base_map.items() if base_id is None]
+
+    def get_or_create_catalyst(self, name, cat_type=None, shutdown_mode=None, is_main=False):
+        """Atomically returns an existing Catalyst by name or creates and registers a new one."""
+        with self._lock:
+            existing = self._catalysts.get(name)
+            if existing is not None:
+                return existing
+
+            if cat_type is None:
+                from .ttCatalyst import ttCatalyst
+                cat_type = ttCatalyst
+
+            if shutdown_mode is None:
+                from .ttCatalyst import ttShutdownMode
+                shutdown_mode = ttShutdownMode.DEPLETING
+
+            return cat_type(name=name, shutdown_mode=shutdown_mode, is_main=is_main)
+
+    @classmethod
+    def _reset_framework(cls):
         """
-        with self._lock.read_access():
-            return self.tonic_by_name.get(name, None)
-
-    def get_tonic_by_id(self, id):
-        """Retrieves a ttEssence instance by its unique ID.
-
-        :param id: The unique integer ID of the essence.
-        :type id: int
-        :return: The ttEssence instance, or None if not found.
-        :rtype: ttEssence or None
+        Completely resets the framework. Clears the singleton instance, named stores,
+        Tonic class caches, and static flags.
         """
-        with self._lock.read_access():
-            return self.tonics.get(id, None)
-
-    def get_service_by_name(self, service):
-        """Retrieves a ttEssence instance by its service name.
-
-        :param service: The name of the service of the essence to retrieve.
-        :type service: str
-        :return: The ttEssence instance, or None if not found.
-        :rtype: ttEssence or None
-        """
-        with self._lock.read_access():
-            srv = self.tonic_by_name.get(service, None)
-            if srv and hasattr(srv, 'service_bases'):
-                return srv
-            return None
+        ttStore.reset_all()
+        try:
+            from .ttTonic import ttTonic
+            ttTonic._reset_caches()
+        except Exception:
+            pass
+        cls._instance = None
+        cls._lock = threading.RLock()
+        cls._init_done = False
 
     def sdump(self):
-        def sdumptonic(t, b, indent):
-            s = f'\n{indent}{t.id:02d}[{t.name}] <{t.__class__.__name__}>'
+        """Returns a formatted string representing the current topology of the Ledger."""
+        with self._lock:
+            lines = ["Ledger dump"]
 
-            if hasattr(t, 'tonics_sparkling'):
-                s += f' catalyzing:{t.tonics_sparkling} '
+            def _dump_node(tid, indent=""):
+                tonic = self.tonics.get(tid)
 
-            if t.life_cycle.isfinishing():
-                s += ' FINISHING '
+                if tonic is None:
+                    return
 
-            if hasattr(t, 'service_bases'):
-                if t.base != b:
-                    return s + ' SERVICE COPY'
-                for sb in t.servicing_bases:
-                    s += f'\n{indent}  sb: {sb.id:02d}[{sb.name}]'
+                life_cycle = f" ttLC.{tonic.life_cycle.name}"
 
-            for i in t.infusions:
-                if i.life_cycle.iscompleted():
-                    s += f'\n | {indent}{i.id:02d}[{i.name}] <COMPLETED>'
-                else:
-                    s += sdumptonic(i, t, ' | ' + indent)
-            return s
+                is_crucial = tid in self.crucial_infusions
+                crucial_flag = " [CRUCIAL]" if is_crucial else ""
 
+                class_name = tonic.__class__.__name__
+                name = tonic.name or "Unnamed"
 
-        from .ttLiquid import ttLiquid
-        s = 'Ledger dump'
+                s_flag = ""
+                if tid in self.service_clients:
+                    client_cnt = len(self.service_clients[tid])
+                    s_flag = f" [SERVICE: {client_cnt} clients]"
+                elif name in self.singletons:
+                    s_flag = " [SINGLETON]"
 
-        # Changed from iterating list to iterating dict values
-        for t in self.tonics.values():
-            if isinstance(t, ttLiquid):
-                if t.base is None:
-                    s += sdumptonic(t, None, ' - ')
-            elif isinstance(t, self.Reservation):
-                s += f'\n - <RESERVATION> {t.id:02d}[{t.name}]'
+                lines.append(
+                    f"{indent}- {tid:02d}[{name}] <{class_name}>{life_cycle}{crucial_flag}{s_flag}"
+                )
 
-        return s + '\n'
+                children = self.infusions_map.get(tid, [])
+                for child_id in children:
+                    _dump_node(child_id, indent + " |  ")
+
+            root_ids = [tid for tid, base_id in self.base_map.items() if base_id is None]
+
+            for root_id in root_ids:
+                _dump_node(root_id, " ")
+
+            return "\n".join(lines)
+
+class ttTime:
+    """
+    Thread-safe virtual time management for TaskTonic.
+    Ensures deterministic testing by decoupling from the system clock.
+    """
+    _time_lock = threading.Lock()
+    _real_time_mode = True
+    _start_epoch = 0.0
+    _virtual_wall_epoch = 0.0
+    _total_frozen_time = 0.0
+    _fast_forward_offset = 0.0
+
+    _freeze_start_time = 0.0
+    _is_frozen = False
+
+    @classmethod
+    def initialize(cls, real_time=True, virtual_epoch=None):
+        """Initializes the clock for a new test or production run."""
+        with cls._time_lock:
+            cls._real_time_mode = real_time
+            cls._start_epoch = time.time()
+            cls._virtual_wall_epoch = (
+                float(virtual_epoch) if virtual_epoch is not None else cls._start_epoch
+            )
+            cls._total_frozen_time = 0.0
+            cls._fast_forward_offset = 0.0
+            cls._is_frozen = False
+            cls._freeze_start_time = 0.0
+
+    @classmethod
+    def set_virtual_epoch(cls, epoch_timestamp: float) -> None:
+        """Sets the wall-clock anchor timestamp used by scheduled timers in virtual time mode."""
+        with cls._time_lock:
+            cls._virtual_wall_epoch = float(epoch_timestamp)
+
+    @classmethod
+    def wall_offset(cls) -> float:
+        """Returns the offset to convert Catalyst timestamps to wall-clock Unix epoch seconds."""
+        with cls._time_lock:
+            if cls._real_time_mode:
+                return 0.0
+            return cls._virtual_wall_epoch
+
+    @classmethod
+    def now(cls):
+        """Returns the current virtual or real time."""
+        with cls._time_lock:
+            current_real = time.time()
+
+            if cls._real_time_mode:
+                return current_real
+
+            active_real = cls._freeze_start_time if cls._is_frozen else current_real
+            virtual_time = (
+                (active_real - cls._start_epoch)
+                - cls._total_frozen_time
+                + cls._fast_forward_offset
+            )
+            return virtual_time
+
+    @classmethod
+    def freeze(cls):
+        """Pauses the virtual clock."""
+        with cls._time_lock:
+            if not cls._is_frozen and not cls._real_time_mode:
+                cls._freeze_start_time = time.time()
+                cls._is_frozen = True
+
+    @classmethod
+    def unfreeze(cls):
+        """Resumes the virtual clock and accumulates the paused duration atomically."""
+        with cls._time_lock:
+            if cls._is_frozen and not cls._real_time_mode:
+                frozen_duration = time.time() - cls._freeze_start_time
+                cls._total_frozen_time += frozen_duration
+                cls._is_frozen = False
+
+    @classmethod
+    def fast_forward(cls, seconds: float) -> None:
+        """Instantly jumps the virtual clock forward and wakes all Catalysts."""
+        with cls._time_lock:
+            cls._fast_forward_offset += seconds
+
+        ledger = ttLedger()
+        if ledger is not None:
+            for cat in ledger.get_all_catalysts():
+                if hasattr(cat, "wake"):
+                    cat.wake()
+
+    @classmethod
+    def reset(cls):
+        """Wipes the time state for framework reset."""
+        cls.initialize(real_time=True)

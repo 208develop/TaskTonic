@@ -1,0 +1,196 @@
+/* TaskTonic Option 3: Steel Blue header + tonic cyan/amber accents */
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #1b446b;
+  --md-primary-fg-color--light: #295f87;
+  --md-primary-fg-color--dark: #133454;
+  --md-accent-fg-color: #0284c7;
+  --md-typeset-a-color: #156598;
+
+  /* TaskTonic component tokens (light) */
+  --tt-nav-active: #156598;
+  --tt-split-bg: #26436840;
+  --tt-split-border: #2643685e;
+  --tt-quote-bg: rgba(53, 92, 130, 0.06);
+  --tt-quote-border: #2793c4;
+  --tt-nav-divider: rgba(53, 92, 130, 0.22);
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #163858;
+  --md-primary-fg-color--light: #20507c;
+  --md-primary-fg-color--dark: #0f2942;
+  --md-accent-fg-color: #38bdf8;
+  --md-typeset-a-color: #38bdf8;
+
+  /* TaskTonic component tokens (dark) */
+  --tt-nav-active: #38bdf8;
+  --tt-split-bg: #2643685e;
+  --tt-split-border: rgba(184, 212, 236, 0.14);
+  --tt-quote-bg: rgba(184, 212, 236, 0.05);
+  --tt-quote-border: #38bdf8;
+  --tt-nav-divider: rgba(184, 212, 236, 0.16);
+}
+
+/* Subtle fizz watermark anchored to the right edge of the header bar */
+.md-header {
+  background-image: url("../assets/header-sparkles.svg");
+  background-repeat: no-repeat;
+  background-position: right center;
+  background-size: 280px 100%;
+}
+
+/* 3px cyan-to-amber-to-cyan engine glow divider below the header */
+.md-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #2793c4 0%, #e5ad4e 50%, #2793c4 100%);
+  pointer-events: none;
+}
+
+/* Keep the header wordmark sharp and hide the duplicate site_name label */
+.md-header__button.md-logo img {
+  height: 1.8rem;
+  width: auto;
+}
+
+.md-header__title .md-header__topic:first-child {
+  visibility: hidden;
+}
+
+/* Unified two-column intro card (illustration + text), top-aligned */
+.tt-split {
+  display: flex;
+  gap: 1rem;
+  align-items: flex-start;
+  margin: .8rem 0;
+  padding: .6rem .6rem;
+  background-color: var(--tt-split-bg);
+  border: 1px solid var(--tt-split-border);
+  border-radius: 10px;
+  font-style: italic;
+}
+
+.tt-split-media {
+  flex: 0 0 300px;
+  padding-top: 0.2rem;
+}
+
+.tt-split-media p {
+  margin: 0;
+}
+
+.tt-split-media img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+.tt-split-text {
+  flex: 1 1 auto;
+}
+
+.tt-split-text > :first-child {
+  margin-top: 0;
+}
+
+.tt-split-text > :last-child {
+  margin-bottom: 0;
+}
+
+@media (max-width: 48rem) {
+  .tt-split {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tt-split-media {
+    flex: 0 0 auto;
+    max-width: 340px;
+    padding-top: 0;
+  }
+}
+
+/* Inline floated illustrations with text wrapping (no card background) */
+.tt-float-left,
+.tt-float-right {
+  width: 300px;
+  max-width: 45%;
+  margin-bottom: 0.75rem;
+}
+
+.tt-float-left {
+  float: left;
+  margin-right: 1.5rem;
+}
+
+.tt-float-right {
+  float: right;
+  margin-left: 1.5rem;
+}
+
+.tt-float-left p,
+.tt-float-right p {
+  margin: 0;
+}
+
+.tt-float-left img,
+.tt-float-right img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
+/* Prevent the next heading or divider from colliding with a tall floated image */
+.md-typeset h2,
+.md-typeset h3,
+.md-typeset hr,
+.tt-clear {
+  clear: both;
+}
+
+@media (max-width: 48rem) {
+  .tt-float-left,
+  .tt-float-right {
+    float: none;
+    width: 100%;
+    max-width: 340px;
+    margin: 0 0 1rem 0;
+  }
+}
+
+/* Subtle card styling for standard Markdown blockquotes (e.g., From Tonic to Tech) */
+.md-typeset blockquote {
+  background-color: var(--tt-quote-bg);
+  border-left: 0.25rem solid var(--tt-quote-border);
+  border-radius: 0.25rem;
+  padding: 0.8rem 1.1rem;
+  color: var(--md-default-fg-color);
+  /*font-size: 80%;*/
+}
+
+/* Hide the redundant site title above the left sidebar on desktop */
+@media screen and (min-width: 76.25em) {
+  .md-nav--primary > .md-nav__title {
+    display: none;
+  }
+}
+
+/* Match active navigation item color to the TaskTonic palette */
+.md-nav__item .md-nav__link--active {
+  color: var(--tt-nav-active);
+}
+
+/* Subtle horizontal dividers in the left navigation sidebar */
+.md-nav--primary > .md-nav__list > .md-nav__item:nth-child(5),
+.md-nav--primary > .md-nav__list > .md-nav__item:nth-child(7) {
+  margin-top: 0.7rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--tt-nav-divider);
+}

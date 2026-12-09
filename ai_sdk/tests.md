@@ -1,2136 +1,5480 @@
 # TaskTonic Testing
 
-## `File: testing\test_core.py`
+## `File: testing/conftest.py`
 ```python
-# test_core.py
+# tasktonic/conftest.py
 import pytest
-from TaskTonic import ttLiquid, ttFormula
+from TaskTonic import ttLedger, ttTime
 
-
-# --- Mock Classes ---
-class SimpleLiquid(ttLiquid):
-    def __init__(self, create_child=False, **kwargs):
-        super().__init__(**kwargs)
-        self.se = SimpleLiquid() if create_child else None
-
-    def get_child_essence(self):
-            return self.se
-
-class LiquidWithService(ttLiquid):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.srv = MockService()
-
-
-class MockService(ttLiquid):
-    _tt_is_service = "MySingletonService"
-    _tt_base_liquid = True
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.init_count = 1
-        self.access_count = 0
-
-    def _tt_init_service_base(self, base, **kwargs):
-        self.access_count += 1
-
-
-class CoreFormula(ttFormula):
-    def creating_formula(self):
-        return (
-            ('tasktonic/testing/dont_start_catalysts', True),
-            ('tasktonic/log/to', 'off'),
-            ('tasktonic/log/default', 'stealth'),
-        )
-
-    def creating_starting_tonics(self):
-        pass
-
-
-# --- Tests ---
-
-def test_ledger_registration():
-    """Test of essences correct een ID krijgen en in de ledger komen."""
-    f = CoreFormula()
-
-    # check creating of main catalyst
-    main_catalyst = f.ledger.get_tonic_by_name('tt_main_catalyst')
-    assert main_catalyst.id == 0
-    assert main_catalyst.name == 'tt_main_catalyst'
-    assert main_catalyst.base is None
-
-    t1 = SimpleLiquid(name="Ess1")
-    assert t1.id == 1
-    assert t1.name == "Ess1"
-
-
-    t2 = SimpleLiquid(name="Ess2")
-    assert t2.id == 2
-    assert t2.name == "Ess2"
-
-    assert t1.id != t2.id
-
-    # Check ledger lookup
-    retrieved = f.ledger.get_tonic_by_name("Ess1")
-    assert retrieved == t1
-
-
-def test_parent_child_binding():
-    """Test parent-child relaties en automatische cleanup."""
-    f = CoreFormula()
-    parent = SimpleLiquid(create_child=True)
-
-    # get the bound child
-    child = parent.get_child_essence()
-
-    assert child.base == parent
-    assert child in parent.infusions
-
-    # Finish parent -> must also finish child
-    parent.finish()
-
-    # both must be 'finished' (id -1 after unregister)
-    assert parent.id == -1
-    assert child.id == -1
-
-
-
-```
-
-## `File: testing\conftest.py`
-```python
-# conftest.py
-import pytest
-from TaskTonic import ttLedger
-
+# Ignore specific subfolders relative to this conftest.py
+collect_ignore = ["test_ttConnect", ]
 
 @pytest.fixture(autouse=True)
-def reset_ledger():
+def auto_reset_tasktonic_framework():
     """
-    Reset de Singleton Ledger voor en na elke test.
-    Dit voorkomt dat IDs oplopen en essences uit vorige tests blijven hangen.
+    Guarantees a clean slate before and after every single test function,
+    even if an assertion fails mid-test.
     """
-    # Setup: Zorg dat we schoon beginnen
-    ttLedger._instance = None
-    ttLedger._singleton_init_done = False
-
     yield
-
-    # Teardown: Ruim op na de test
-    if ttLedger._instance:
-        # Forceer een clear van de interne lijsten indien nodig
-        ttLedger._instance.records = []
-        ttLedger._instance.tonics = []
-        ttLedger._instance.formula = None
-
-    ttLedger._instance = None
-    ttLedger._singleton_init_done = False
+    ledger = ttLedger()
+    for cat in ledger.get_all_catalysts():
+        if getattr(cat, "_sparkling", False):
+            cat.stop()
+    ttLedger._reset_framework()
+    ttTime.reset()
 ```
 
-## `File: testing\test_distiller.py`
+## `File: testing/service_client_lifecycle_report.md`
+# Service Multi-Client Lifecycle Verification
+
+## Complete Lifecycle Sequence: Serv & SUser (1..3)
+
+Verifies instantiation, incremental client registration, single unsubscriptions, and auto-teardown.
+
+### Lifecycle Steps
+
+| Phase / Type | Name | Status | Triggers / Runs | Winning Condition (DNF) |
+| :--- | :--- | :---: | :---: | :--- |
+| `Step` | **Service Instantiation** | `PASS` | 1 | `[tonic='Serv', on_log_marker='SERV_CREATED']` |
+| `Step` | **User 1 Connect** | `PASS` | 1 | `[tonic='Serv', on_log_marker='CLIENT_ADDED_SUser_1']` |
+| `Step` | **User 2 Connect** | `PASS` | 1 | `[tonic='Serv', on_log_marker='CLIENT_ADDED_SUser_2']` |
+| `Step` | **User 3 Connect** | `PASS` | 1 | `[tonic='Serv', on_log_marker='CLIENT_ADDED_SUser_3']` |
+| `Step` | **Service Receives User 1 Disconnect** | `PASS` | 1 | `[tonic='Serv', on_log_marker='CLIENT_REMOVED_SUser_1']` |
+| `Step` | **User 1 Offline** | `PASS` | 1 | `[tonic='SUser_1', on_log_marker='SUser_1_OFFLINE']` |
+| `Step` | **Service Receives User 2 Disconnect** | `PASS` | 1 | `[tonic='Serv', on_log_marker='CLIENT_REMOVED_SUser_2']` |
+| `Step` | **User 2 Offline** | `PASS` | 1 | `[tonic='SUser_2', on_log_marker='SUser_2_OFFLINE']` |
+| `Step` | **Service Receives User 3 Disconnect** | `PASS` | 1 | `[tonic='Serv', on_log_marker='CLIENT_REMOVED_SUser_3']` |
+| `Step` | **User 3 Offline** | `PASS` | 1 | `[tonic='SUser_3', on_log_marker='SUser_3_OFFLINE']` |
+| `Step` | **Service Auto-Closes on Zero Clients** | `PASS` | 1 | `[tonic='Serv', on_log_marker='SERV_FINISHED']` |
+
+### Sparkle & State Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Tester
+    participant MultiUserFormula
+    participant SUser_1
+    participant SUser_2
+    participant SUser_3
+    participant Serv
+    MultiUserFormula->>MultiUserFormula: ttse__on_start()
+    MultiUserFormula->>SUser_1: ttse__on_start()
+    Note right of SUser_1: SUser_1 connected to Serv ['SUser_1_ONLINE']
+    MultiUserFormula->>SUser_2: ttse__on_start()
+    Note right of SUser_2: SUser_2 connected to Serv ['SUser_2_ONLINE']
+    MultiUserFormula->>SUser_3: ttse__on_start()
+    Note right of SUser_3: SUser_3 connected to Serv ['SUser_3_ONLINE']
+    SUser_1->>Serv: ttse__on_start()
+    Note right of Serv: Service created and ready ['SERV_CREATED']
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: Service Instantiation
+    end
+    Serv->>Serv: ttse__on_service_base_added()
+    Note right of Serv: Client connected: SUser_1 ['CLIENT_ADDED_SUser_1', 'CLIENT_ADDED']
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: User 1 Connect
+    end
+    Serv->>Serv: ttse__on_service_base_added()
+    Note right of Serv: Client connected: SUser_2 ['CLIENT_ADDED_SUser_2', 'CLIENT_ADDED']
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: User 2 Connect
+    end
+    Serv->>Serv: ttse__on_service_base_added()
+    Note right of Serv: Client connected: SUser_3 ['CLIENT_ADDED_SUser_3', 'CLIENT_ADDED']
+    Tester->>SUser_1: ttsc__finish()
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: User 3 Connect
+    end
+    SUser_1->>SUser_1: ttse__on_finishing()
+    Serv->>Serv: ttse__on_remove_service_base()
+    Note right of Serv: Client disconnected: SUser_1 ['CLIENT_REMOVED_SUser_1', 'CLIENT_REMOVED']
+    SUser_1->>SUser_1: ttse__on_finished()
+    Note right of SUser_1: SUser_1 finished ['SUser_1_OFFLINE']
+    Tester->>SUser_2: ttsc__finish()
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: Service Receives User 1 Disconnect
+    end
+    SUser_2->>SUser_2: ttse__on_finishing()
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: User 1 Offline
+    end
+    Serv->>Serv: ttse__on_remove_service_base()
+    Note right of Serv: Client disconnected: SUser_2 ['CLIENT_REMOVED_SUser_2', 'CLIENT_REMOVED']
+    SUser_2->>SUser_2: ttse__on_finished()
+    Note right of SUser_2: SUser_2 finished ['SUser_2_OFFLINE']
+    Tester->>SUser_3: ttsc__finish()
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: Service Receives User 2 Disconnect
+    end
+    SUser_3->>SUser_3: ttse__on_finishing()
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: User 2 Offline
+    end
+    Serv->>Serv: ttse__on_remove_service_base()
+    Note right of Serv: Client disconnected: SUser_3 ['CLIENT_REMOVED_SUser_3', 'CLIENT_REMOVED']
+    SUser_3->>SUser_3: ttse__on_finished()
+    Note right of SUser_3: SUser_3 finished ['SUser_3_OFFLINE']
+    Serv->>Serv: ttse__on_finishing()
+    rect rgb(240, 244, 248)
+    Note over Tester: Step Matched: Service Receives User 3 Disconnect
+    end
+    Serv->>Serv: ttse__on_finished()
+    Note right of Serv: Service terminated ['SERV_FINISHED']
+```
+
+
+---
+
+## `File: testing/_tasktonic/test_01_standard_lifecycle.py`
 ```python
+# test_01_standard_lifecycle.py
 import pytest
-import time
-from TaskTonic import ttTonic, ttFormula, ttTimerSingleShot, ttLedger
-from TaskTonic.ttTonicStore.ttDistiller import ttDistiller
+from TaskTonic import ttFormula, ttLC, ttTonic
 
 
-# ==============================================================================
-# FIXTURES
-# ==============================================================================
-
-@pytest.fixture(autouse=True)
-def reset_ledger():
-    """Zorgt voor een schone lei voor elke test en wacht op background threads."""
-    ttLedger._instance = None
-    ttLedger._singleton_init_done = False
-
-    yield
-
-    if ttLedger._instance:
-        for t in ttLedger._instance.tonics:
-            if t and hasattr(t, 'sparkling') and t.id > 0:
-                start_t = time.time()
-                while t.sparkling and time.time() - start_t < 1.0:
-                    time.sleep(0.01)
-
-        ttLedger._instance.records = []
-        ttLedger._instance.tonics = []
-        ttLedger._instance.formula = None
-
-    ttLedger._instance = None
-    ttLedger._singleton_init_done = False
-
-
-# ==============================================================================
-# TONICS VOOR TESTS
-# ==============================================================================
-
-class DUT(ttTonic):
-    def __init__(self, catalyst=None, **kwargs):
-        super().__init__(catalyst=catalyst, **kwargs)
-        self.tm = None
-        self.cycle_count = 0  # Toegevoegd voor de stop_on_probe test
+class LifecycleTargetTonic(ttTonic):
+    def __init__(self, name="TargetTonic"):
+        super().__init__(name=name)
+        self.init_lc_state = self.life_cycle
+        self.events_order = ["__init__"]
+        self.threshold = 10
 
     def ttse__on_start(self):
-        self.to_state('init')
+        self.start_lc_state = self.life_cycle
+        self.events_order.append("on_start")
+        self.to_state("operational")
 
-    def ttse_init__on_enter(self):
-        self.to_state('paused')
+    def ttse_operational__on_enter(self):
+        self.events_order.append("enter_operational")
+        self.log("Target is now operational", markers=["READY"])
 
-    def ttsc_paused__start_timer(self, delay=2.0):
-        # Start een timer, variabel gemaakt voor de OR-logica test
-        self.tm = ttTimerSingleShot(seconds=delay)
-        self.to_state('wait_on_timer')
+    def ttsc_operational__do_work(self, value):
+        self.events_order.append(f"work:{value}")
+        self.log(
+            f"Processed {value}",
+            markers=["WORK_DONE"],
+            probes={"val": value, "threshold": self.threshold},
+        )
 
-    def ttse_wait_on_timer__on_timer(self, info):
-        # Wordt aangeroepen als de timer afloopt
-        self.cycle_count += 1
-        self.to_state('finished_cycle')
+    def ttsc__initiate_shutdown(self):
+        self.events_order.append("initiate_shutdown")
+        self.finish()
+        self.ttsc__should_be_ignored_during_finishing()
 
-    def ttse_finished_cycle__on_enter(self):
-        pass  # empty state
+    def ttsc__should_be_ignored_during_finishing(self):
+        self.events_order.append("ERROR_ZOMBIE_COMMAND_EXECUTED")
 
-    def ttsc__dut_finish(self):
-        self.ttsc__finish()
+    def ttse_operational__on_exit(self):
+        self.events_order.append("exit_operational")
+
+    def ttse__on_finishing(self):
+        self.finishing_lc_state = self.life_cycle
+        self.events_order.append("on_finishing")
+
+    def ttse__on_finished(self):
+        self.finished_lc_state = self.life_cycle
+        self.events_order.append("on_finished")
+        self.log("Target has completely finished", markers=["TERMINATED"])
 
 
-class TestRecipe(ttFormula):
+class StandardLifecycleFormula(ttFormula):
     def creating_formula(self):
         return {
-            'tasktonic/log/to': 'off',  # Geen output tijdens tests
-            'tasktonic/log/default': 'stealth',
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
         }
-
-    def creating_main_catalyst(self):
-        # We gebruiken de Distiller in plaats van de standaard Catalyst
-        self.distiller = ttDistiller(name='tt_main_catalyst')
 
     def creating_starting_tonics(self):
-        DUT(name="MyDevice")
+        self.target = LifecycleTargetTonic(name="TargetTonic")
 
 
-# ==============================================================================
-# TEST 1: BACKWARDS COMPATIBILITY (Legacy Syntax)
-# ==============================================================================
+def test_standard_tonic_lifecycle_and_encapsulation():
+    app = StandardLifecycleFormula()
+    distiller = app.distiller
 
-def test_dut_flow_with_timer():
-    recipe = TestRecipe()
-    ledger = recipe.ledger
-    distiller = recipe.distiller
-    dut = ledger.get_tonic_by_name("MyDevice")
+    scenario = (
+        distiller.create_scenario("Lifecycle & Encapsulation Scenario")
+        .add_step("Startup & Ready")
+            .expect(tonic="TargetTonic", on_log_marker="READY")
+            .on_match(
+                dassert=[
+                    ("init_lc_state", ttLC.LIQUID),
+                    ("start_lc_state", ttLC.SPARKLING),
+                ],
+                yield_to_test=True,
+            )
+            .end_step()
+        .add_step("Work Completed")
+            .expect(tonic="TargetTonic", on_log_marker="WORK_DONE")
+            .on_match(
+                trigger_sparkle=("TargetTonic", "ttsc__initiate_shutdown", ()),
+            )
+            .end_step()
+        .add_step("Clean Termination")
+            .expect(tonic="TargetTonic", on_log_marker="TERMINATED")
+            .end_step()
+    )
 
-    assert isinstance(distiller, ttDistiller)
-    assert dut is not None
-    assert set(dut._index_to_state) == {'init', 'paused', 'wait_on_timer', 'finished_cycle'}
+    # Phase 1: Run until yield_to_test after READY
+    scenario.execute(timeout_sec=2.0)
 
-    # STAP 1: Oude platte syntax
-    status = distiller.sparkle(timeout=1.0, till_state_in=['paused'])
-    assert 'state_trigger: [paused]' in status.get('stop_condition', [])
-    assert dut.get_current_state_name() == 'paused'
+    target = app.target
+    assert app.ledger.get_tonic_by_name("TargetTonic") is target
 
-    # STAP 2: Vuur handmatig een commando af
-    dut.ttsc__start_timer(delay=2.0)
-    status = distiller.sparkle(timeout=1.0, till_state_in=['wait_on_timer'])
-    assert dut.get_current_state_name() == 'wait_on_timer'
+    # Verify Strict Encapsulation: external code cannot mutate Tonic state directly
+    with pytest.raises(RuntimeError, match="Strict Encapsulation Error"):
+        target.to_state("hacked_state")
 
-    # STAP 3: Wacht op de timer via de oude global sparkle_in check
-    status = distiller.sparkle(timeout=5.0, till_sparkle_in=['ttse__on_timer'])
-    assert 'sparkle_trigger: [ttse__on_timer]' in status.get('stop_condition', [])
-    assert dut.get_current_state_name() == 'finished_cycle'
+    # Alter parameter and queue work, then resume scenario to completion
+    target.tt_test_alter("threshold", 99)
+    target.ttsc__do_work(42)
 
-    # Finish
-    dut.ttsc__dut_finish()
-    status = distiller.sparkle(timeout=0.5)
-    print(ledger.sdump())
-    print(distiller.stat_print(status))
+    trace = scenario.execute(timeout_sec=2.0)
+    assert trace.result() is True
 
-    assert 'catalyst finished' in status['stop_condition']
+    assert trace.get_probes("val", tonic_name="TargetTonic")[0][1] == 42
+    assert trace.get_probes("threshold", tonic_name="TargetTonic")[0][1] == 99
 
+    assert target.finishing_lc_state == ttLC.FINISHING
+    assert target.finished_lc_state == ttLC.FINISHED
+    assert target.life_cycle.is_finished() is True
 
-    distiller.teardown_test_environment()
+    expected_sequence = [
+        "__init__",
+        "on_start",
+        "enter_operational",
+        "work:42",
+        "initiate_shutdown",
+        "exit_operational",
+        "on_finishing",
+        "on_finished",
+    ]
+    assert target.events_order == expected_sequence
+    assert "ERROR_ZOMBIE_COMMAND_EXECUTED" not in target.events_order
 
+    assert app.ledger.get_tonic_by_name("TargetTonic") is None
+    assert app.ledger.get_tonic_by_id(target.id) is None
 
-# ==============================================================================
-# TEST 2: ADVANCED CONTRACTS (Multi-Tonic, AND/OR logic, Probes)
-# ==============================================================================
-
-class MultiDeviceRecipe(TestRecipe):
-    def creating_starting_tonics(self):
-        # We spawnen er nu TWEE om AND/OR logica te testen
-        DUT(name="Device_Fast")
-        DUT(name="Device_Slow")
-
-
-def test_advanced_distiller_contracts():
-    recipe = MultiDeviceRecipe()
-    ledger = recipe.ledger
-    distiller = recipe.distiller
-    dev_fast = ledger.get_tonic_by_name("Device_Fast")
-    dev_slow = ledger.get_tonic_by_name("Device_Slow")
-
-    # --- DEEL 1: De 'AND' Conditie (stop_match_count: 'all') ---
-    # We wachten expliciet tot BEIDE devices gepauzeerd zijn
-    trace1 = distiller.sparkle(contract={
-        'timeout': 2.0,
-        'stop_match_count': 'all',
-        'tonics': {
-            'Device_Fast': {'till_state_in': ['paused']},
-            'Device_Slow': {'till_state_in': ['paused']}
-        }
-    })
-
-    print(distiller.stat_print(trace1))
-    print(trace1['contract_details'])
+    app.finish_distilling(reset_framework=True)
 
 
-    assert 'contract_met' in trace1['stop_condition']
-    assert trace1['contract_details']['match_count'] == 2
-    assert trace1['contract_details']['target_count'] == 2
-    assert trace1['contract_details']['matched_tonics'] ==  {'Device_Fast': ["state: 'paused'"], 'Device_Slow': ["state: 'paused'"]}
-
-    assert dev_fast.get_current_state_name() == 'paused'
-    assert dev_slow.get_current_state_name() == 'paused'
-
-    # --- DEEL 2: De 'OR' Conditie met Probes (stop_match_count: 1) ---
-    # We geven ze ongelijke timers
-    dev_fast.ttsc__start_timer(delay=0.5)
-    dev_slow.ttsc__start_timer(delay=2.5)
-
-    # We vertellen de Distiller te stoppen zodra de ALLEREERSTE Tonic klaar is.
-    # We checken dit puur op basis van de interne variabele via 'stop_on_probe'.
-    trace2 = distiller.sparkle(contract={
-        'timeout': 5.0,
-        'stop_match_count': 1,  # Stop als er 1 matcht!
-        'tonics': {
-            'Device_Fast': {
-                'probes': ['cycle_count'],
-                'stop_on_probe': {'cycle_count': 1}
-            },
-            'Device_Slow': {
-                'probes': ['cycle_count'],
-                'stop_on_probe': {'cycle_count': 1}
-            }
-        }
-    })
-
-    assert 'contract_met' in trace2['stop_condition']
-    assert dev_fast.cycle_count == 1
-    assert dev_fast.get_current_state_name() == 'finished_cycle'
-
-    # Device_Slow is trager en moet nog steeds wachten
-    assert dev_slow.cycle_count == 0
-    assert dev_slow.get_current_state_name() == 'wait_on_timer'
-
-    # --- DEEL 3: Wacht op de trage ---
-    trace3=distiller.sparkle(contract={
-        'timeout': 5.0,
-        'stop_match_count': 1,
-        'tonics': {
-            'Device_Slow': {'till_state_in': ['finished_cycle']}
-        }
-    })
-
-    assert 'contract_met' in trace3['stop_condition']
-    assert dev_slow.cycle_count == 1
-
-    # Cleanup
-    dev_fast.ttsc__dut_finish()
-    dev_slow.ttsc__dut_finish()
-    distiller.teardown_test_environment()
+if __name__ == "__main__":
+    test_standard_tonic_lifecycle_and_encapsulation()
+    print("Test 01 passed successfully!")
 ```
 
-## `File: testing\test_store.py`
+## `File: testing/_tasktonic/test_02_infusions_and_placebos.py`
 ```python
-import pytest
-import threading
-import time
-from typing import List, Tuple, Any
-
-# Adjust the import below to match your actual project structure
-# from TaskTonic.ttTonicStore import Store, Item, ttStore
-# For this example, assuming they are available in the context:
-from TaskTonic.ttTonicStore import ttStore
-from TaskTonic.internals.Store import Store, Item
+# test_02_infusions_and_placebos.py
+from TaskTonic import ttFormula, ttLC, ttTonic
 
 
-# ======================================================================================================================
-# PART 1: Core Data & Structure Tests (Store & Item)
-# ======================================================================================================================
-class TestStoreCore:
-    """
-    Tests for the foundational Store and Item classes.
-    Focuses on path manipulation, data retrieval, syntax support, and hierarchical navigation.
-    """
+class CrucialDatabaseWorker(ttTonic):
+    def __init__(self, db_uri, pool_size=5):
+        super().__init__(name="DBWorker")
+        self.db_uri = db_uri
+        self.pool_size = pool_size
 
-    @pytest.fixture
-    def store(self):
-        """
-        Fixture to provide a clean Store instance for every test method.
-        """
-        return Store()
+    def ttsc__query(self, sql):
+        raise RuntimeError("Real DB should be substituted by ttPlacebo in unit tests!")
 
-    def test_basic_set_and_get(self, store):
-        """
-        Test simple key-value setting and retrieval using absolute paths.
-        """
-        store.set([
-            ('config/version', '1.0.0'),
-            ('config/debug', True)
-        ])
 
-        assert store.get('config/version') == '1.0.0'
-        assert store.get('config/debug') is True
-        # Test default value for missing key
-        assert store.get('config/missing', 'default') == 'default'
+class NonCrucialTelemetryWorker(ttTonic):
+    def __init__(self, endpoint):
+        super().__init__(name="TelemetryWorker")
+        self.endpoint = endpoint
 
-    def test_iterable_types_in_set(self, store):
-        """
-        Test that .set() accepts both lists and tuples (Iterable check).
-        This validates the fix for the PyCharm warning/static analysis.
-        """
-        # Case 1: List of tuples (Standard)
-        store.set([('a', 1)])
-        assert store.get('a') == 1
+    def ttsc__send_metric(self, metric_name, value):
+        raise RuntimeError("Real Telemetry should be substituted by ttPlacebo in unit tests!")
 
-        # Case 2: Tuple of tuples (The specific requested fix)
-        # This ensures ((k,v), (k,v)) is valid runtime syntax
-        store.set((
-            ('b', 2),
-            ('c', 3)
-        ))
-        assert store.get('b') == 2
-        assert store.get('c') == 3
 
-    def test_children_filtering(self, store):
-        """
-        Test the .children() iterator with and without prefix filtering.
-        Verifies that:
-        - No argument returns ALL children (lists and properties).
-        - prefix='' returns only standard list items (created with '#').
-        - prefix='name' returns only specific list items (created with 'name#').
-        """
-        # Define complex data structure as requested
-        data = [
-            ('sensors/#', 'temp_sensor_1'),  # Creates index 0 (e.g., sensors/#0)
-            ('sensors/./unit', 'C'),
-            ('sensors/./val', 25.5),
+class SystemOrchestratorTUT(ttTonic):
+    def __init__(self, name="OrchestratorTUT"):
+        super().__init__(name=name)
+        self.last_db_rows = None
+        self.telemetry_ack_received = False
 
-            ('sensors/#', 'hum_sensor'),  # Creates index 1 (e.g., sensors/#1)
-            ('sensors/./unit', '%'),
-            ('sensors/./val', 60),
+    def ttse__on_start(self):
+        self.db = self.mark_crucial(
+            CrucialDatabaseWorker("postgres://localhost/prod", pool_size=10)
+        )
+        self.telemetry = NonCrucialTelemetryWorker("https://metrics.local")
+        self.to_state("ready")
 
-            ('sensors/extra', 33),  # A standard property (not a list item)
+    def ttse_ready__on_enter(self):
+        self.log("Orchestrator is ready", markers=["TUT_READY"])
 
-            ('sensors/sens#', 'temp_sensor_2'),  # Creates named list index 0 (e.g., sensors/sens#0)
-            ('sensors/sens./unit', 'C'),
-            ('sensors/sens./val', 25.5),
+    def ttsc_ready__execute_workflow(self):
+        self.db.ttsc__query("SELECT * FROM sensors")
+        self.telemetry.ttsc__send_metric("workflow_runs", 1)
+
+    def ttse_ready__on_db_result(self, rows):
+        self.last_db_rows = rows
+        self.log(f"Received {len(rows)} rows from DB", markers=["DB_OK"])
+
+    def ttse_ready__on_telemetry_ack(self, status):
+        self.telemetry_ack_received = (status == "ACK")
+        self.log("Telemetry ACK received", markers=["TELEMETRY_OK"])
+
+    def ttse__on_finished(self):
+        self.log("OrchestratorTUT finished", markers=["TUT_FINISHED"])
+
+
+class PlaceboHierarchyFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+        }
+
+    def creating_starting_tonics(self):
+        self.distiller.substitute(CrucialDatabaseWorker, name="PlaceboDB")
+        self.distiller.substitute(NonCrucialTelemetryWorker, name="PlaceboTelemetry")
+        self.tut = SystemOrchestratorTUT(name="OrchestratorTUT")
+
+
+def test_placebo_interaction_and_crucial_vs_non_crucial_teardown():
+    app = PlaceboHierarchyFormula()
+    distiller = app.distiller
+
+    sc_boot = distiller.create_scenario("Boot TUT and Placebos")
+    sc_boot.add_step("Wait for TUT Ready").expect(
+        tonic="OrchestratorTUT",
+        on_log_marker="TUT_READY",
+    )
+    assert sc_boot.execute(timeout_sec=2.0).result() is True
+
+    placebo_db = app.ledger.get_tonic_by_name("PlaceboDB")
+    placebo_tel = app.ledger.get_tonic_by_name("PlaceboTelemetry")
+    assert placebo_db is not None
+    assert placebo_tel is not None
+
+    assert placebo_db.init_args == ("postgres://localhost/prod",)
+    assert placebo_db.init_kwargs == {"pool_size": 10}
+    assert placebo_tel.init_args == ("https://metrics.local",)
+    assert placebo_db.id in app.ledger.crucial_infusions
+    assert placebo_tel.id not in app.ledger.crucial_infusions
+
+    placebo_tel.auto_reply(
+        on_sparkle="ttsc__send_metric",
+        reply_sparkle="ttse__on_telemetry_ack",
+        reply_args=("ACK",),
+    )
+
+    # --- PART 1: Bidirectional Placebo Communication ---
+    sc1 = distiller.create_scenario("Placebo Communication")
+    app.tut.ttsc__execute_workflow()
+
+    sc1.add_step("DB Placebo Intercepts Query").expect(
+        tonic="PlaceboDB",
+        on_sparkle="ttsc__query",
+    ).on_match(
+        reply_from_placebo=(
+            "PlaceboDB",
+            "ttse__on_db_result",
+            ([{"id": 1, "temp": 21.5}],),
+        ),
+    )
+
+    sc1.add_step("TUT Receives DB & Telemetry Results").expect(
+        tonic="OrchestratorTUT",
+        on_log_marker="DB_OK",
+    ).and_expect(
+        tonic="OrchestratorTUT",
+        on_log_marker="TELEMETRY_OK",
+    ).on_match(
+        dassert=[
+            ("last_db_rows", [{"id": 1, "temp": 21.5}]),
+            ("telemetry_ack_received", True),
         ]
-        store.set(data)
-
-        # 1. Test .children() WITHOUT arguments -> Should return EVERYTHING (4 items)
-        # Expected keys: #0, #1, extra, sens#0
-        sensors_node = store.at('sensors')
-        all_children = list(sensors_node.children())
-
-        assert len(all_children) == 4
-
-        # Verify that 'extra' is among them
-        # We look for the item where the value is 33
-        has_extra = any(item.v == 33 for item in all_children)
-        assert has_extra is True
-
-        # 2. Test .children(prefix='') -> Should return only standard list items (2 items)
-        # Expected: #0 (temp_sensor_1) and #1 (hum_sensor)
-        # It should EXCLUDE 'extra' and 'sens#0'
-        standard_list_items = list(sensors_node.children(prefix=''))
-
-        assert len(standard_list_items) == 2
-        assert standard_list_items[0].v == 'temp_sensor_1'
-        assert standard_list_items[1].v == 'hum_sensor'
-
-        # 3. Test .children(prefix='sens') -> Should return only 'sens#' items (1 item)
-        # Expected: sens#0 (temp_sensor_2)
-        sens_list_items = list(sensors_node.children(prefix='sens'))
-
-        assert len(sens_list_items) == 1
-        assert sens_list_items[0].v == 'temp_sensor_2'
-        assert sens_list_items[0]['unit'].v == 'C'
-
-    def test_item_navigation_and_value(self, store):
-        """
-        Test the Item object (cursor) functionality: .v property and navigation via [].
-        """
-        store.set([('machine/settings/speed', 100)])
-
-        # Get an Item pointer
-        speed_item = store.at('machine/settings/speed')
-
-        assert isinstance(speed_item, Item)
-        assert speed_item.v == 100
-
-        # Change value via Item
-        speed_item.v = 150
-        assert store.get('machine/settings/speed') == 150
-
-    def test_item_parent_navigation(self, store):
-        """
-        Test navigating up the tree using .parent.
-
-        This test covers two scenarios:
-        1. Hierarchy where every level has an explicit value.
-        2. Hierarchy where intermediate levels are just containers (value is None),
-           verified by checking their children.
-        """
-        # --- Scenario 1: Explicit values at every level ---
-        store.set([
-            ('grandparent', 100),
-            ('grandparent/parent', 200),
-            ('grandparent/parent/child', 300)
-        ])
-
-        item_child = store.at('grandparent/parent/child')
-        item_parent = item_child.parent
-        item_gp = item_parent.parent
-
-        # Verify values to ensure .parent returned the correct node
-        assert item_child.v == 300
-        assert item_parent.v == 200
-        assert item_gp.v == 100
-
-        # Verify that root parent is None (or handles gracefully)
-        # Assuming 'grandparent' is at root level:
-        assert item_gp.parent is None or item_gp.parent.path == ''
-
-        # --- Scenario 2: Container nodes (folders without values) ---
-        store.set([
-            ('folder/doc_a', 'content_a'),
-            ('folder/doc_b', 'content_b')
-        ])
-
-        item_doc_a = store.at('folder/doc_a')
-        item_folder = item_doc_a.parent
-
-        # The folder itself was never assigned a value, so it should be None
-        assert item_folder.v is None
-
-        # However, it acts as a parent container, so we verify via children()
-        # We expect 'doc_a' and 'doc_b' to be children of 'folder'
-        folder_contents = list(item_folder.children())
-
-        assert len(folder_contents) == 2
-
-        # Extract values from children to verify content
-        child_values = [child.v for child in folder_contents]
-        assert 'content_a' in child_values
-        assert 'content_b' in child_values
-
-    def test_item_list_root(self, store):
-        """
-        Test .list_root functionality.
-        This should find the list item itself, even when deep inside that item's properties.
-        """
-        store.set([
-            ('users/#', 'alice'),
-            ('users/./profile/age', 30)
-        ])
-
-        # We are deep inside the structure: users -> #0 -> profile -> age
-        age_item = store.at('users/#0/profile/age')
-
-        # list_root should return the item at 'users/#0'
-        root_item = age_item.list_root
-
-        assert root_item.v == 'alice'
-
-    def test_dict_set_input(self, store):
-        """
-        Test that .set() also handles standard dictionaries correctly.
-        """
-        store.set({
-            'direct/path': 123,
-            'another/path': 'abc'
-        })
-        assert store.get('direct/path') == 123
-
-    def test_complex_nested_updates(self, store):
-        """
-        Test updating an existing structure without wiping siblings.
-        """
-        # Initial setup
-        store.set([
-            ('grp/a', 1),
-            ('grp/b', 2)
-        ])
-
-        # Update only 'a'
-        store.set([('grp/a', 99)])
-
-        assert store.get('grp/a') == 99
-        assert store.get('grp/b') == 2  # Should still exist
-
-
-# ======================================================================================================================
-# PART 2: Advanced ttStore Features (Events, Locking, Concurrency)
-# ======================================================================================================================
-
-class MockStore(ttStore):
-    """
-    Minimal subclass of ttStore to test service functionalities in isolation.
-    """
-    _tt_is_service = "mock_store"
-
-class TestTTStoreFeatures:
-    """
-    Tests for ttStore specific features: Subscriptions, Event Callbacks, and Thread Safety.
-    """
-
-    @pytest.fixture
-    def store(self):
-        # return MockStore()
-        return Store()
-
-    def test_subscribe_and_callback(self, store):
-        """
-        Test if subscribers receive the correct updates.
-        """
-        received_updates = []
-
-        def on_update(updates):
-            # updates is expected to be a list of tuples: (path, new, old, source)
-            received_updates.extend(updates)
-
-        # Subscribe to the 'sensors' path
-        store.subscribe('sensors', on_update, recursive=True)
-
-        # Perform a set action inside a group
-        with store.group():
-            store.set([
-                ('sensors/temp', 20),
-                ('other/param', 5)  # Should NOT trigger the callback
-            ])
-
-        # Assertions
-        # 1. We expect only 1 update (for sensors/temp), not for other/param
-        assert len(received_updates) == 1
-
-        path, new_val, old_val, source = received_updates[0]
-        assert path == 'sensors/temp'
-        assert new_val == 20
-
-    def test_wildcard_subscription(self, store):
-        """
-        Test if subscribing to a parent path catches changes in children.
-        """
-        updates_received = 0
-
-        def callback(updates):
-            nonlocal updates_received
-            updates_received += len(updates)
-
-        store.subscribe('config', callback, recursive=True)
-
-        with store.group():
-            store.set([
-                ('config/a', 1),
-                ('config/nested/b', 2),  # Should also trigger 'config' (no recursive set)
-                ('config/nested', 3),
-                ('outside', 4)
-            ])
-
-        assert updates_received == 3
-
-    def test_multithreading_locking_integrity(self, store):
-        """
-        STRESS TEST: Thread Safety.
-
-        Scenario: 10 threads running simultaneously.
-        Each thread appends 100 items to the SAME list in the store ('logs/#').
-
-        Expected Result: The list 'logs' must contain exactly 1000 items.
-        Failure Mode: Race conditions cause items to be overwritten or RuntimeErrors.
-        """
-        num_threads = 10
-        items_per_thread = 100
-        total_expected = num_threads * items_per_thread
-
-        def worker(thread_id):
-            for i in range(items_per_thread):
-                # Using '#' syntax forces a read-modify-write operation (get len, add item).
-                # This requires robust locking inside the Store implementation.
-                store.set([
-                    ('logs/#', f"t{thread_id}-{i}"),
-                    ('logs/./val', i)
-                ])
-                # Tiny sleep to encourage context switching to provoke race conditions
-                time.sleep(0.0001)
-
-        threads = []
-        for i in range(num_threads):
-            t = threading.Thread(target=worker, args=(i,))
-            threads.append(t)
-
-        for t in threads:
-            t.start()
-
-        for t in threads:
-            t.join()
-
-        # Check results
-        # We cannot use store.get('logs') as it returns None for containers.
-        # Instead, we use .children() to count the created items.
-        logs_container = store.at('logs')
-        all_logs = list(logs_container.children())
-
-        assert len(all_logs) == total_expected, \
-            f"Race condition detected! Expected {total_expected} items, found {len(all_logs)}."
-
-        # Optional: Verify data integrity of the last item
-        # This confirms that the values were stored correctly associated with the list items
-        last_item = all_logs[-1]
-        assert 't' in str(last_item.v)
-        assert isinstance(last_item['val'].v, int)
-
-    def test_read_write_concurrency(self, store):
-        """
-        Test stability when one thread reads continuously while another writes continuously.
-        Ensures no RuntimeError (dictionary changed size during iteration) occurs.
-        """
-        stop_event = threading.Event()
-
-        def writer():
-            idx = 0
-            while not stop_event.is_set():
-                store.set([('status/heartbeat', idx)])
-                idx += 1
-                time.sleep(0.001)
-
-        def reader():
-            reads = 0
-            while not stop_event.is_set():
-                val = store.get('status/heartbeat')
-                reads += 1
-                time.sleep(0.001)
-            return reads
-
-        w_thread = threading.Thread(target=writer)
-        r_thread = threading.Thread(target=reader)
-
-        w_thread.start()
-        r_thread.start()
-
-        # Let them run concurrently for 1 second
-        time.sleep(1)
-
-        stop_event.set()
-        w_thread.join()
-        r_thread.join()
-
-        # If we reached here without an exception, the test passed.
-        assert store.get('status/heartbeat') > 0
-
-
-class TestStoreNewFeatures:
-    """
-    Tests for the newly added advanced subscription features:
-    - MQTT-style wildcards (* and **)
-    - Atomic Snapshots (extract)
-    - Self-reference in Snapshots (.)
-    - Immediate Initialization (trigger_now)
-    - Subscribing via Items
-    """
-
-    @pytest.fixture
-    def store(self):
-        return Store()
-
-    def test_wildcard_single_level(self, store):
-        """
-        Test the single-level wildcard (*).
-        It should match exactly one path segment.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        # Subscribe to any view under ui/
-        store.subscribe("ui/*/view", callback)
-
-        with store.group():
-            store.set("ui/dashboard/view", "active")  # Should match
-            store.set("ui/settings/view", "hidden")  # Should match
-            store.set("ui/dashboard/other", 123)  # Should NOT match (wrong suffix)
-            store.set("backend/dashboard/view", 1)  # Should NOT match (wrong prefix)
-
-        assert len(events) == 2
-
-        paths = [e[0] for e in events]
-        assert "ui/dashboard/view" in paths
-        assert "ui/settings/view" in paths
-
-    def test_wildcard_recursive_level(self, store):
-        """
-        Test the recursive wildcard (**).
-        It should match across multiple path segments.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        store.subscribe("system/**/status", callback)
-
-        with store.group():
-            # Should match (one level deep)
-            store.set("system/network/status", "ok")
-            # Should match (two levels deep)
-            store.set("system/cpu/core_1/status", "high")
-            # Should NOT match (doesn't end with status)
-            store.set("system/cpu/core_1/usage", 99)
-
-        assert len(events) == 2
-
-        paths = [e[0] for e in events]
-        assert "system/network/status" in paths
-        assert "system/cpu/core_1/status" in paths
-
-    def test_atomic_snapshots_with_extract_and_self(self, store):
-        """
-        Test extracting specific fields into a flat dictionary,
-        including the self-reference (.).
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        # Initial state setup
-        store.set([
-            ("sensor/temp", 25.0),
-            ("sensor/temp/unit", "Celsius"),
-            ("sensor/temp/battery", 80)
-        ])
-
-        # Subscribe to the temp sensor, but only extract the value itself and the unit
-        # We explicitly exclude battery by not listing it
-        store.subscribe(
-            "sensor/temp",
-            callback,
-            extract=[".", "unit"],
-            recursive=False
-        )
-
-        # Trigger a change on the base path
-        store.set("sensor/temp", 26.5)
-
-        assert len(events) == 1
-
-        path, snapshot, old_val, source = events[0]
-        assert path == "sensor/temp"
-
-        # Verify the snapshot dictionary
-        assert isinstance(snapshot, dict)
-        assert snapshot["."] == 26.5
-        assert snapshot["unit"] == "Celsius"
-
-        # Verify unrequested fields are not in the snapshot
-        assert "battery" not in snapshot
-
-    def test_trigger_now(self, store):
-        """
-        Test if trigger_now=True immediately fires the callback with the current state.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        store.set("app/ready", True)
-
-        # Subscribe with trigger_now, it should fire immediately during the function call
-        store.subscribe("app/ready", callback, trigger_now=True)
-
-        assert len(events) == 1
-
-        path, val, old_val, source = events[0]
-        assert path == "app/ready"
-        assert val is True
-        assert old_val is None
-        assert source == "init"
-
-    def test_trigger_now_with_extract(self, store):
-        """
-        Test if trigger_now=True works correctly in combination with extract snapshots.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        store.set([
-            ("ui/button", "submit"),
-            ("ui/button/color", "blue")
-        ])
-
-        # This should immediately return a snapshot of the current state
-        store.subscribe("ui/button", callback, extract=[".", "color"], trigger_now=True)
-
-        assert len(events) == 1
-
-        path, snapshot, old_val, source = events[0]
-        assert path == "ui/button"
-        assert snapshot["."] == "submit"
-        assert snapshot["color"] == "blue"
-
-    def test_item_subscribe(self, store):
-        """
-        Test if subscribing directly via an Item object works identically
-        to calling subscribe on the store.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        # Get the cursor
-        btn_item = store.at("ui/dialog/btn_ok")
-
-        # Subscribe via the item
-        btn_item.subscribe(callback)
-
-        # Trigger an update using the item's .v setter
-        btn_item.v = "clicked"
-
-        assert len(events) == 1
-        assert events[0][0] == "ui/dialog/btn_ok"
-        assert events[0][1] == "clicked"
-
-    def test_wildcard_combined_with_snapshot(self, store):
-        """
-        Test combining single-level wildcards (*) with atomic snapshots (extract).
-        Scenario: A list of UI parameters where modifying any ID triggers a snapshot
-        of that specific ID's properties (color and active state).
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        # 1. Initial setup: Two UI buttons with their own state
-        store.set([
-            ("ui/items/btn_save/color", "blue"),
-            ("ui/items/btn_save/active", True),
-            ("ui/items/btn_cancel/color", "red"),
-            ("ui/items/btn_cancel/active", False)
-        ])
-
-        # 2. Subscribe to ANY item under ui/items/
-        # We want to extract 'color' and 'active' relative to the matched item.
-        store.subscribe(
-            "ui/items/*",
-            callback,
-            extract=["color", "active"],
-            recursive=True
-        )
-
-        # 3. Action: Modify the color of btn_cancel
-        store.set("ui/items/btn_cancel/color", "grey")
-
-        # 4. Assertions for the first action
-        assert len(events) == 1
-
-        path, snapshot, old_val, source = events[0]
-
-        # It should trigger exactly on the modified item's root path
-        assert path == "ui/items/btn_cancel"
-
-        # The snapshot must contain the new color, AND the unchanged active state
-        assert isinstance(snapshot, dict)
-        assert snapshot["color"] == "grey"
-        assert snapshot["active"] is False
-
-        # 5. Action: Modify the other button
-        events.clear()
-        store.set("ui/items/btn_save/active", False)
-
-        # 6. Assertions for the second action
-        assert len(events) == 1
-        assert events[0][0] == "ui/items/btn_save"
-        assert events[0][1]["color"] == "blue"  # Fetched the unchanged color
-        assert events[0][1]["active"] is False  # The newly set active state
-
-    def test_trigger_now_basic_value(self, store):
-        """
-        Test of trigger_now direct de huidige state afvuurt als een 'init' event.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        # Zet een initiële waarde in de store
-        store.set("system/status", "online")
-
-        # Abonneer met trigger_now=True
-        store.subscribe("system/status", callback, trigger_now=True)
-
-        # De callback moet onmiddellijk afgevuurd zijn, zonder dat er een nieuwe set() is gedaan
-        assert len(events) == 1
-
-        path, val, old_val, source = events[0]
-        assert path == "system/status"
-        assert val == "online"
-        assert old_val is None  # Bij een init is er conceptueel geen old_val
-        assert source == "init"  # Dit bewijst dat het door de trigger_now logica komt
-
-    def test_trigger_now_empty_path(self, store):
-        """
-        Test of trigger_now netjes omgaat met paden waar nog geen data in zit.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        # Abonneer op een pad dat nog niet bestaat
-        store.subscribe("ghost/path", callback, trigger_now=True)
-
-        assert len(events) == 1
-
-        path, val, old_val, source = events[0]
-        assert path == "ghost/path"
-        assert val is None  # Moet veilig None teruggeven
-        assert source == "init"
-
-    def test_trigger_now_with_extract_snapshot(self, store):
-        """
-        Test of trigger_now correct een atomische snapshot (dictionary) opbouwt
-        als dit gecombineerd wordt met de extract parameter.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        # Zet een complexe structuur op
-        store.set([
-            ("ui/widget_1", "active"),
-            ("ui/widget_1/color", "blue"),
-            ("ui/widget_1/size", 100),
-            ("ui/widget_1/hidden", False)
-        ])
-
-        # Abonneer met zowel trigger_now als extract
-        store.subscribe(
-            "ui/widget_1",
-            callback,
-            extract=[".", "color", "size"],
-            trigger_now=True
-        )
-
-        assert len(events) == 1
-
-        path, snapshot, old_val, source = events[0]
-
-        assert path == "ui/widget_1"
-        assert source == "init"
-
-        # Verifieer dat de snapshot een correct opgebouwde dictionary is
-        assert isinstance(snapshot, dict)
-        assert snapshot["."] == "active"
-        assert snapshot["color"] == "blue"
-        assert snapshot["size"] == 100
-
-        # Het veld 'hidden' mag niet in de snapshot zitten, want het zat niet in de extract lijst
-        assert "hidden" not in snapshot
-
-    def test_trigger_now_with_wildcard_and_snapshot(self, store):
-        """
-        Test if trigger_now correctly fetches a list of items using a wildcard,
-        builds snapshots for ALL existing matches, and returns them in one initial batch.
-        Crucial for initial UI rendering of lists.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        # 1. Pre-fill the store with multiple items
-        store.set([
-            ("ui/list/item_1/color", "red"),
-            ("ui/list/item_1/active", True),
-            ("ui/list/item_2/color", "blue"),
-            ("ui/list/item_2/active", False),
-            ("ui/other_stuff/color", "green")  # Should be ignored
-        ])
-
-        # 2. Subscribe with trigger_now, wildcard, AND extract
-        store.subscribe(
-            "ui/list/*",
-            callback,
-            extract=["color", "active"],
-            recursive=True,
-            trigger_now=True
-        )
-
-        # 3. Assertions
-        assert len(events) == 2
-
-        # Extract paths and snapshots for easy checking
-        results = {e[0]: e[1] for e in events}
-
-        assert "ui/list/item_1" in results
-        assert "ui/list/item_2" in results
-
-        assert results["ui/list/item_1"]["color"] == "red"
-        assert results["ui/list/item_1"]["active"] is True
-
-        assert results["ui/list/item_2"]["color"] == "blue"
-        assert results["ui/list/item_2"]["active"] is False
-
-    def test_unsubscribe_by_instance(self, store):
-        """Test if unsubscribing via an instance (owner) removes all linked callbacks."""
-
-        class MockWidget:
-            def __init__(self):
-                self.count = 0
-
-            def on_change(self, events):
-                self.count += 1
-
-        widget = MockWidget()
-        # Automatically detects 'widget' as owner because on_change is a bound method
-        store.subscribe("ui/theme", widget.on_change)
-
-        # Update 1: Should trigger
-        store.set("ui/theme", "dark")
-        assert widget.count == 1
-
-        # Unsubscribe using the instance
-        store.unsubscribe(widget)
-
-        # Update 2: Should NOT trigger
-        store.set("ui/theme", "light")
-        assert widget.count == 1
-
-    def test_unsubscribe_lambda_with_owner(self, store):
-        """Test if a lambda linked to an owner is correctly removed."""
-        results = []
-
-        class Owner: pass
-
-        my_owner = Owner()
-
-        # Subscribe a lambda and manually link it to my_owner
-        store.subscribe("data/val", lambda e: results.append(e), owner=my_owner)
-
-        # Update 1: Should trigger
-        store.set("data/val", 100)
-        assert len(results) == 1
-
-        # Unsubscribe the owner
-        store.unsubscribe(my_owner)
-
-        # Update 2: Should NOT trigger
-        store.set("data/val", 200)
-        assert len(results) == 1
-
-    def test_unsubscribe_by_callback_function(self, store):
-        """Test if unsubscribing via the function itself works."""
-        self.call_count = 0
-
-        def my_callback(events):
-            self.call_count += 1
-
-        store.subscribe("system/status", my_callback)
-
-        store.set("system/status", "online")
-        assert self.call_count == 1
-
-        # Unsubscribe using the function reference
-        store.unsubscribe(my_callback)
-
-        store.set("system/status", "offline")
-        assert self.call_count == 1
-
-    def test_item_unsubscribe_all_on_path(self, store):
-        """Test if item.unsubscribe() without args clears the entire path."""
-        count_a = 0
-        count_b = 0
-
-        def cb_a(e): nonlocal count_a; count_a += 1
-
-        def cb_b(e): nonlocal count_b; count_b += 1
-
-        item = store.at("ui/sidebar")
-        item.subscribe(cb_a, owner=self) # use owner, because internal function, no class method
-        item.subscribe(cb_b, owner=self)
-
-        item.v = "open"
-        assert count_a == 1
-        assert count_b == 1
-
-        # Remove ALL listeners for this path
-        item.unsubscribe(self)
-
-        item.v = "closed"
-        assert count_a == 1
-        assert count_b == 1
-
-
-# ======================================================================================================================
-# PART 3: Proxy Nodes (StoreLink) & Batch Iteration (set_each)
-# ======================================================================================================================
-
-class TestStoreLinkAndSetEach:
-    """
-    Tests for the StoreLink proxy pattern (aliasing) via the .link_to() method
-    and the set_each batching method.
-    """
-
-    @pytest.fixture
-    def store(self):
-        """Fixture to provide a clean Store instance for every test method."""
-        return Store()
-
-    def test_storelink_passive_read_write(self, store):
-        """
-        Test if a passive link (bubble_events=False) correctly redirects basic reads
-        and writes to the canonical target path.
-        """
-        # 1. Setup canonical data
-        store.set("devices/lamp_1", {"state": "off", "brightness": 0})
-
-        # 2. Create a passive link via Item method
-        store.at("house/living/main_light").link_to("devices/lamp_1", bubble_events=False)
-
-        # 3. Test reading via alias
-        alias_item = store.at("house/living/main_light")
-        assert alias_item.v["state"] == "off"
-
-        # 4. Test writing via alias
-        alias_item.set("brightness", 100)
-
-        # 5. Verify the canonical path was updated
-        assert store.get("devices/lamp_1/brightness") == 100
-
-    def test_storelink_deep_path_resolution(self, store):
-        """
-        Test if the Store correctly resolves paths segment by segment when
-        writing to or reading from a sub-property of a link.
-        """
-        store.set("devices/thermostat_1/temperature", 21.5)
-
-        store.at("rooms/kitchen/climate").link_to("devices/thermostat_1", bubble_events=False)
-
-        # Access deep property through the link
-        deep_item = store.at("rooms/kitchen/climate/temperature")
-        assert deep_item.v == 21.5
-
-        # Modify deep property through the link
-        deep_item.v = 22.0
-
-        # Verify the physical device was updated
-        assert store.get("devices/thermostat_1/temperature") == 22.0
-
-    def test_storelink_active_event_bubbling(self, store):
-        """
-        Test if an active link (bubble_events=True) intercepts changes from the canonical path
-        and injects an event into its own alias path so subscribers are notified.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        store.set("devices/sensor_1/motion", False)
-
-        store.at("security/zones/front_door").link_to("devices/sensor_1", bubble_events=True)
-
-        # Subscribe to the alias path sub-property
-        store.subscribe("security/zones/front_door/motion", callback)
-
-        # Change the canonical path
-        store.set("devices/sensor_1/motion", True)
-
-        # The active link should have injected an event for the alias
-        assert len(events) == 1
-        path, new_val, old_val, source = events[0]
-        assert path == "security/zones/front_door/motion"
-        assert new_val is True
-
-    def test_storelink_cascading_delete(self, store):
-        """
-        Test if deleting a canonical item automatically destroys the link
-        and propagates a 'None' event to alias subscribers.
-        """
-        events = []
-
-        def callback(e):
-            events.extend(e)
-
-        store.set("system/users/u1", {"name": "Alice"})
-
-        store.at("ui/current_user").link_to("system/users/u1", bubble_events=True)
-        store.subscribe("ui/current_user", callback)
-
-        # Remove canonical item
-        store.remove_item("system/users/u1")
-
-        # Link should be destroyed and None propagated to alias
-        assert store.get("ui/current_user") is None
-
-        # Check the events. One should be the removal of the alias.
-        removal_events = [e for e in events if e[0] == "ui/current_user" and e[1] is None]
-        assert len(removal_events) == 1
-
-    def test_storelink_circular_prevention(self, store):
-        """
-        Test if the deep path resolution catches circular links and raises
-        a ValueError to prevent infinite recursion/loops.
-        """
-        store.at("folder_a").link_to("folder_b")
-        store.at("folder_b").link_to("folder_a")
-
-        with pytest.raises(ValueError) as excinfo:
-            store.get("folder_a/prop")
-
-        assert "Circular StoreLink detected" in str(excinfo.value)
-
-    def test_storelink_dump_format(self, store):
-        """
-        Test if links are serialized correctly during a store dump,
-        allowing them to be restored later.
-        """
-        store.set("devices/dummy", 123)
-        store.at("alias/dummy").link_to("devices/dummy", bubble_events=True)
-
-        dump_data = dict(store.dump())
-
-        assert dump_data["devices/dummy"] == 123
-
-        alias_dump = dump_data["alias/dummy"]
-        assert isinstance(alias_dump, dict)
-        assert alias_dump["$link"] == "devices/dummy"
-        assert alias_dump["bubble_events"] is True
-
-    def test_item_set_each_with_prefix(self, store):
-        """
-        Test the set_each method with a prefix filter.
-        It should update matching children and ignore others.
-        """
-        store.set([
-            ("room/lamp#0/brightness", 0),
-            ("room/lamp#1/brightness", 0),
-            ("room/fan#0/speed", 0)
-        ])
-
-        room = store.at("room")
-
-        # Use set_each with a prefix to target only lamps
-        room.set_each("brightness", 100, prefix="lamp")
-
-        assert store.get("room/lamp#0/brightness") == 100
-        assert store.get("room/lamp#1/brightness") == 100
-
-        # Fan should remain unaffected and not have a brightness property
-        assert store.get("room/fan#0/speed") == 0
-        assert store.get("room/fan#0/brightness") is None
-
-    def test_item_set_each_without_prefix(self, store):
-        """
-        Test the set_each method without a prefix filter.
-        It should update all immediate children.
-        """
-        store.set([
-            ("ui/widgets/#/disabled", False),
-            ("ui/widgets/#/disabled", False),
-            ("ui/widgets/#/disabled", False)
-        ])
-
-        assert store.get("ui/widgets/#0/disabled") is False
-        assert store.get("ui/widgets/#1/disabled") is False
-        assert store.get("ui/widgets/#2/disabled") is False
-
-        widgets = store.at("ui/widgets")
-
-        # Apply to all children
-        widgets.set_each("disabled", True)
-
-        assert store.get("ui/widgets/#0/disabled") is True
-        assert store.get("ui/widgets/#1/disabled") is True
-        assert store.get("ui/widgets/#2/disabled") is True
-
-    def test_set_each_through_storelink(self, store):
-        """
-        Complex scenario: Test if set_each works correctly when the children
-        it iterates over are actually links pointing elsewhere.
-        """
-        store.set("devices/l1/power", "off")
-        store.set("devices/l2/power", "off")
-
-        store.at("house/lamps/l1").link_to("devices/l1")
-        store.at("house/lamps/l2").link_to("devices/l2")
-
-        # Perform set_each on the alias folder
-        store.at("house/lamps").set_each("power", "on")
-
-        # Check if canonical devices were updated via deep resolution
-        assert store.get("devices/l1/power") == "on"
-        assert store.get("devices/l2/power") == "on"
-
-
-# ======================================================================================================================
-# PART 4: Event Routing Scenarios
-# ======================================================================================================================
-
-class TestEventRoutingScenarios:
-
-    @pytest.fixture
-    def store(self):
-        return Store()
-
-    def test_event_routing_passive_link(self, store):
-        """
-        Scenario 1: Passive Link (bubble_events=False)
-        Proves that a physical change ONLY bubbles up the physical tree,
-        and leaves the alias tree completely silent (no event storms).
-        """
-        store.set("devices/l1/power", "off")
-        store.at("house/lamps/l1").link_to("devices/l1", bubble_events=False)
-
-        device_events = []
-        house_events = []
-
-        store.subscribe("devices", lambda e: device_events.extend(e), recursive=True, owner=self)
-        store.subscribe("house/lamps", lambda e: house_events.extend(e), recursive=True, owner=self)
-
-        store.set("devices/l1/power", "on")
-
-        assert len(device_events) == 1, "The physical tree should receive the event."
-        assert device_events[0][0] == "devices/l1/power"
-
-        assert len(house_events) == 0, "A passive link should NOT bubble events to its alias tree."
-
-    def test_event_routing_active_link(self, store):
-        """
-        Scenario 2: Active Link (bubble_events=True)
-        Proves that a physical change bubbles up the physical tree,
-        AND is actively injected into the alias tree so context-listeners are notified.
-        """
-        store.set("devices/motion_1/detected", False)
-        store.at("house/living/motion").link_to("devices/motion_1", bubble_events=True)
-
-        device_events = []
-        house_events = []
-
-        store.subscribe("devices", lambda e: device_events.extend(e), recursive=True, owner=self)
-        store.subscribe("house/living", lambda e: house_events.extend(e), recursive=True, owner=self)
-
-        store.set("devices/motion_1/detected", True)
-
-        assert len(device_events) == 1, "The physical tree should receive the event."
-        assert device_events[0][0] == "devices/motion_1/detected"
-
-        assert len(house_events) == 1, "An active link MUST bubble events to its alias tree."
-        assert house_events[0][0] == "house/living/motion/detected"
-        assert house_events[0][1] is True
-
-    def test_wildcard_combined_with_active_storelink(self, store):
-        """
-        Scenario 3: Wildcards over Active Links
-        Proves that a wildcard subscription on an alias folder correctly catches
-        injected events from multiple active StoreLinks inside that folder.
-        """
-        # 1. Setup physical devices
-        store["devices/sw_1/state"] = "off"
-        store["devices/sw_2/state"] = "off"
-        store["devices/sensor/temp"] = 20   # Unrelated device
-
-        # 2. Setup the functional room layout with active links
-        # We explicitly want to hear about changes to these switches in this room
-        store.at("house/living/switches/main").link_to("devices/sw_1", bubble_events=True)
-        store.at("house/living/switches/reading").link_to("devices/sw_2", bubble_events=True)
-
-        events_caught = []
-
-        def callback(e):
-            events_caught.extend(e)
-
-        # 3. Subscribe to ALL switches in the living room
-        # Using recursive=True so we also catch the '/state' sub-property
-        store.subscribe("house/living/switches/*", callback, recursive=True, owner=self)
-
-        # 4. Trigger changes on the physical devices
-        store.set("devices/sw_1/state", "on")
-        store.set("devices/sensor/temp", 21)  # Should NOT trigger the wildcard
-        store.set("devices/sw_2/state", "on")
-
-        # 5. Assertions
-        # We expect exactly 2 events (the two switches). The temp sensor is ignored.
-        assert len(events_caught) == 2, "Wildcard should have caught exactly 2 injected alias events."
-
-        # Verify the paths were correctly translated to the alias paths
-        paths_caught = [e[0] for e in events_caught]
-        assert "house/living/switches/main/state" in paths_caught
-        assert "house/living/switches/reading/state" in paths_caught
-
-        # Verify the values
-        assert events_caught[0][1] == "on"
-        assert events_caught[1][1] == "on"
+    )
+
+    trace1 = sc1.execute(timeout_sec=2.0)
+    assert trace1.result() is True
+    assert placebo_db.recorded_calls[0][0] == "ttsc__query"
+    assert placebo_db.recorded_calls[0][1] == ("SELECT * FROM sensors",)
+
+    # --- PART 2: Non-Crucial Child Finishes -> TUT Must Stay Alive! ---
+    sc2 = distiller.create_scenario("Non-Crucial Teardown")
+    placebo_tel.finish()
+    app.tut.db.ttsc__query("SELECT 1")
+
+    sc2.add_step("Wait Telemetry Finished").expect(
+        tonic="PlaceboTelemetry",
+        on_sparkle="ttse__on_finished",
+    ).on_match(
+        trigger_sparkle=("PlaceboDB", "ttsc__query", ("SELECT 1",)),
+    )
+    sc2.add_step("Verify TUT Still Alive").expect(
+        tonic="PlaceboDB",
+        on_sparkle="ttsc__query",
+    )
+
+    trace2 = sc2.execute(timeout_sec=2.0)
+    assert trace2.result() is True
+    assert placebo_tel.life_cycle == ttLC.FINISHED
+    assert app.ledger.get_tonic_by_name("PlaceboTelemetry") is None
+    assert app.tut.life_cycle == ttLC.SPARKLING
+
+    # --- PART 3: Crucial Child Finishes -> TUT Must Automatically Finish! ---
+    sc3 = distiller.create_scenario("Crucial Teardown Cascade")
+    placebo_db.finish()
+
+    sc3.add_step("TUT Cascades to Finished").expect(
+        tonic="OrchestratorTUT",
+        on_log_marker="TUT_FINISHED",
+    )
+
+    trace3 = sc3.execute(timeout_sec=2.0)
+    assert trace3.result() is True
+    assert placebo_db.life_cycle == ttLC.FINISHED
+    assert app.tut.life_cycle == ttLC.FINISHED
+    assert app.ledger.get_tonic_by_name("OrchestratorTUT") is None
+
+    app.finish_distilling(reset_framework=True)
+
+
+def test_parent_finish_cascades_down_to_all_children():
+    app = PlaceboHierarchyFormula()
+    distiller = app.distiller
+
+    sc_boot = distiller.create_scenario("Boot TUT")
+    sc_boot.add_step("Wait Ready").expect(
+        tonic="OrchestratorTUT",
+        on_log_marker="TUT_READY",
+    )
+    assert sc_boot.execute(timeout_sec=2.0).result() is True
+
+    placebo_db = app.ledger.get_tonic_by_name("PlaceboDB")
+    placebo_tel = app.ledger.get_tonic_by_name("PlaceboTelemetry")
+    assert placebo_db is not None
+    assert placebo_tel is not None
+
+    sc_finish = distiller.create_scenario("Downward Teardown Cascade")
+    app.tut.ttsc__finish()
+
+    sc_finish.add_step("Wait TUT Finished").expect(
+        tonic="OrchestratorTUT",
+        on_log_marker="TUT_FINISHED",
+    )
+    assert sc_finish.execute(timeout_sec=2.0).result() is True
+
+    app.finish_distilling()
+
+    assert app.tut.life_cycle == ttLC.FINISHED
+    assert placebo_db.life_cycle == ttLC.FINISHED
+    assert placebo_tel.life_cycle == ttLC.FINISHED
+    assert app.ledger.get_tonic_by_name("PlaceboDB") is None
+    assert app.ledger.get_tonic_by_name("PlaceboTelemetry") is None
+
+    app.reset_framework()
+
+
+if __name__ == "__main__":
+    test_placebo_interaction_and_crucial_vs_non_crucial_teardown()
+    test_parent_finish_cascades_down_to_all_children()
+    print("Test 02 passed successfully!")
 ```
 
-## `File: testing\test_ttTonic.py`
+## `File: testing/_tasktonic/test_03_state_machines.py`
 ```python
-import pytest
-import threading
-from TaskTonic import ttTonic, ttFormula
-from TaskTonic.ttTonicStore import ttDistiller, ttDistillerFormula
+# test_03_state_machines.py
+from TaskTonic import ttFormula, ttTonic
 
 
-# --- Definition of a child Tonic to test infusions ---
-class MockInfusion(ttTonic):
-    def __init__(self):
-        super().__init__()
-        self.is_running = False
-        self.is_finished = False
+class MultiDimensionalStateTonic(ttTonic):
+    def __init__(self, name="StateMaster"):
+        super().__init__(name=name)
+        self.hook_history = []
+        self.layer1_history = []
+        self.stale_command_ran = False
 
     def ttse__on_start(self):
-        self.is_running = True
-        self.is_finished = False
+        self.to_state("idle", layer=0)
+        self.to_state(("led", "off"), layer=1)
 
-    def ttse__on_finished(self):
-        self.is_running = False
-        self.is_finished = True
-
-
-# --- Definition of the Device Under Test (DUT) ---
-class StateMachineTestTonic(ttTonic):
-    def __init__(self, name=None, log_mode=None, catalyst=None):
-        super().__init__(name, log_mode, catalyst)
-        self.action_log = []
-        self.received_list_id = None
-        self.child = None
-
-    # --- TEST INTERFACE --------------------------------------------------------
-    def ttsc__reenter_current_state(self):
-        self.reenter_current_state()
-    def ttsc__start_up_infusion(self):
-        self.child = MockInfusion()
-    # ---------------------------------------------------------------------------
-
-    def ttse__on_start(self):
-        self.action_log.append("on_start")
-        self.to_state('idle')
-
-    def ttse__on_finished(self):
-        self.action_log.append("on_finished")
-
-    def ttsc__test_state(self, state):
-        self.to_state(state)
-
-    # --- State Machine Handlers ---
     def ttse_idle__on_enter(self):
-        self.action_log.append("enter_idle")
+        self.hook_history.append("enter:idle")
+        self.log("Entered idle", markers=["AT_IDLE"])
 
     def ttse_idle__on_exit(self):
-        self.action_log.append("exit_idle")
+        self.hook_history.append("exit:idle")
+
+    def ttsc_idle__start_brewing(self):
+        self.hook_history.append("cmd:start_brewing_begin")
+        self.to_state(("active", "heating"), layer=0)
+        assert self._state_layers.get(0) == ("idle", None)
+        self.hook_history.append("cmd:start_brewing_end")
+
+    def ttsc_idle__idle_only_action(self):
+        self.stale_command_ran = True
+        self.hook_history.append("ERROR:idle_only_action_ran")
 
     def ttse_active__on_enter(self):
-        self.action_log.append("enter_active")
+        self.hook_history.append("enter:active")
 
     def ttse_active__on_exit(self):
-        self.action_log.append("exit_active")
+        self.hook_history.append("exit:active")
 
-    # --- Sparkles with Parameters ---
-    def ttsc__receive_data(self, data_list, data_dict):
-        self.action_log.append("receive_data")
-        self.received_list_id = id(data_list)
+    def ttsc_active__emergency_abort(self):
+        self.hook_history.append("cmd:emergency_abort")
+        self.to_state("idle", layer=0)
 
-    # --- State-bound Sparkles ---
-    def ttsc_active__process_task(self):
-        self.action_log.append("process_active")
+    def ttse_active_heating__on_enter(self):
+        self.hook_history.append("enter:active.heating")
+        self.log("Heating boiler", markers=["AT_HEATING"])
 
-    def ttsc__process_task(self):
-        self.action_log.append("process_default")
+    def ttse_active_heating__on_exit(self):
+        self.hook_history.append("exit:active.heating")
 
-    def ttsc__dut_finish(self):
-        self.ttsc__finish()
+    def ttsc_active_heating__temp_ok(self):
+        self.hook_history.append("cmd:temp_ok")
+        self.to_sub_state("pumping", layer=0)
+
+    def ttse_active_pumping__on_enter(self):
+        self.hook_history.append("enter:active.pumping")
+        self.log("Pumping water", markers=["AT_PUMPING"])
+
+    def ttse_active_pumping__on_exit(self):
+        self.hook_history.append("exit:active.pumping")
+
+    def ttse_1_led__on_enter(self):
+        self.layer1_history.append("L1:enter:led")
+
+    def ttse_1_led_off__on_enter(self):
+        self.layer1_history.append("L1:enter:led.off")
+
+    def ttse_1_led_off__on_exit(self):
+        self.layer1_history.append("L1:exit:led.off")
+
+    def ttsc_1_led_off__toggle_led(self):
+        self.to_sub_state("on", layer=1)
+
+    def ttse_1_led_on__on_enter(self):
+        self.layer1_history.append("L1:enter:led.on")
+        self.log("LED is now ON", markers=["LED_ON"])
+
+    def ttse_1_led_on__on_exit(self):
+        self.layer1_history.append("L1:exit:led.on")
+
+    def ttsc_1_led_on__toggle_led(self):
+        self.to_sub_state("off", layer=1)
 
 
-# --- Definition of the Test Formula ---
-class TestRecipe(ttDistillerFormula):
+class StateMachineTestFormula(ttFormula):
     def creating_formula(self):
         return {
-            'tasktonic/log/to': 'off',
-            'tasktonic/log/default': 'full',
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
         }
 
     def creating_starting_tonics(self):
-        StateMachineTestTonic(name="TestDevice")
+        self.sm = MultiDimensionalStateTonic(name="StateMaster")
 
 
-# --- Pytest Fixtures ---
-@pytest.fixture
-def setup_distiller():
-    """Fixture to set up and tear down the Distiller and DUT for each test."""
-    recipe = TestRecipe()
-    ledger = recipe.ledger
-    distiller = ledger.get_tonic_by_name('tt_main_catalyst')
-    dut = ledger.get_tonic_by_name("TestDevice")
+def test_1d_2d_and_parallel_layer_state_machines():
+    app = StateMachineTestFormula()
+    distiller = app.distiller
 
-    yield distiller, dut
+    scenario = (
+        distiller.create_scenario("2D & Layer 1 State Machine Flow")
+        .add_step("Initial Idle")
+            .expect(tonic="StateMaster", on_log_marker="AT_IDLE")
+            .on_match(yield_to_test=True)
+            .end_step()
+        .add_step("Entered Heating & LED On")
+            .expect(tonic="StateMaster", on_log_marker="AT_HEATING")
+            .on_match(trigger_sparkle=("StateMaster", "ttsc__temp_ok", ()))
+            .end_step()
+        .add_step("Sub-state Switched to Pumping")
+            .expect(tonic="StateMaster", on_log_marker="AT_PUMPING")
+            .on_match(trigger_sparkle=("StateMaster", "ttsc__emergency_abort", ()))
+            .end_step()
+        .add_step("Returned to Idle")
+            .expect(tonic="StateMaster", on_log_marker="AT_IDLE")
+            .on_match(dassert=("stale_command_ran", False))
+            .end_step()
+    )
 
-    # Teardown
-    distiller.teardown_test_environment()
+    # Step 1: Run until Initial Idle yields back to test
+    scenario.execute(timeout_sec=1.0)
 
+    sm = app.sm
+    sm.ttsc__start_brewing()
+    sm.ttsc__idle_only_action()
+    sm.ttsc__toggle_led()
 
-# --- Test Cases ---
-def test_thread_safety_and_parameter_copying(setup_distiller):
-    distiller, dut = setup_distiller
+    # Step 2: Resume scenario and run through heating -> pumping -> abort back to idle
+    trace_flow = scenario.execute(timeout_sec=2.0)
+    assert trace_flow.result() is True
 
-    # Wait for the device to reach the idle state
-    distiller.sparkle(timeout=1.0, till_state_in=['idle'])
-    assert "enter_idle" in dut.action_log
+    expected_layer0_hooks = [
+        "enter:idle",
+        "cmd:start_brewing_begin",
+        "cmd:start_brewing_end",
+        "exit:idle",
+        "enter:active",
+        "enter:active.heating",
+        "cmd:temp_ok",
+        "exit:active.heating",
+        "enter:active.pumping",
+        "cmd:emergency_abort",
+        "exit:active.pumping",
+        "exit:active",
+        "enter:idle",
+    ]
+    assert sm.hook_history == expected_layer0_hooks
 
-    original_list = [9, 8, 7]
-    original_dict = {"status": "testing"}
-    original_list_id = id(original_list)
+    expected_layer1_hooks = [
+        "L1:enter:led",
+        "L1:enter:led.off",
+        "L1:exit:led.off",
+        "L1:enter:led.on",
+    ]
+    assert sm.layer1_history == expected_layer1_hooks
+    assert sm._state_layers[0] == ("idle", None)
+    assert sm._state_layers[1] == ("led", "on")
 
-    # Simulate an external event coming from a different thread (e.g. UI or Network)
-    def background_worker():
-        dut.ttsc__receive_data(original_list, original_dict)
-
-    thread = threading.Thread(target=background_worker)
-    thread.start()
-    thread.join()
-
-    # Wait for the catalyst to process the specific sparkle
-    distiller.sparkle(timeout=1.0, till_sparkle_in=['ttsc__receive_data'])
-
-    assert "receive_data" in dut.action_log
-
-    if dut.received_list_id == original_list_id:
-        pytest.fail("Mutable parameters were not copied across threads!")
-
-
-def test_state_machine_transitions(setup_distiller):
-    distiller, dut = setup_distiller
-
-    # INIT
-    status = distiller.sparkle(timeout=1.0, till_state_in=['idle'])
-    assert 'state_trigger: [idle]' in status.get('stop_condition', [])
-    dut.action_log.clear()
-
-
-    # STAP 1: Normal transition to 'active'
-    dut.ttsc__to_state('active')
-    status = distiller.sparkle(timeout=1.0, till_state_in=['active'])
-
-    assert 'state_trigger: [active]' in status.get('stop_condition', [])
-    assert "exit_idle" in dut.action_log
-    assert "enter_active" in dut.action_log
-
-    dut.action_log.clear()
-
-    # STAP 2: Idempotent transition (should do nothing)
-    dut.ttsc__to_state('active')
-    distiller.sparkle(timeout=0.2)  # Process queue, no trigger expected
-
-    assert "exit_active" not in dut.action_log
-    assert "enter_active" not in dut.action_log
-
-    # STAP 3: Forced re-entry of the current state
-    dut.ttsc__reenter_current_state()
-    # Or explicitly: dut.to_state('active', force_reenter=True)
-    distiller.sparkle(timeout=0.2)
-
-    assert "exit_active" in dut.action_log
-    assert "enter_active" in dut.action_log
+    app.finish_distilling(reset_framework=True)
 
 
-def test_state_bound_sparkles(setup_distiller):
-    distiller, dut = setup_distiller
+if __name__ == "__main__":
+    test_1d_2d_and_parallel_layer_state_machines()
+    print("Test 03 passed successfully!")
+```
 
-    distiller.sparkle(timeout=1.0, till_state_in=['idle'])
-
-    # Calling process_task in 'idle' should hit the default handler
-    dut.ttsc__process_task()
-    distiller.sparkle(timeout=0.5)
-
-    assert "process_default" in dut.action_log
-    assert "process_active" not in dut.action_log
-
-    dut.action_log.clear()
-
-    # Move to 'active' state
-    dut.ttsc__to_state('active')
-    distiller.sparkle(timeout=1.0, till_state_in=['active'])
-
-    # Calling process_task in 'active' should hit the state-bound handler
-    dut.ttsc__process_task()
-    distiller.sparkle(timeout=0.5, till_sparkle_in=['ttsc_active__process_task'])
-
-    assert "process_active" in dut.action_log
-    assert "process_default" not in dut.action_log
+## `File: testing/_tasktonic/test_04_singletons_and_services.py`
+```python
+# test_04_singletons_and_services.py
+from TaskTonic import ttFormula, ttLC, ttTonic
 
 
-def test_cleanup_infusions_on_finish(setup_distiller):
-    distiller, dut = setup_distiller
-    distiller.md_create('test_cleanup_infusions_on_finish')
-    distiller.md_add_ledger()
+class CircularSingletonA(ttTonic):
+    _tt_flavor = {
+        "name": "CircA",
+        "scope": "SINGLETON",
+    }
 
-    dut.ttsc__start_up_infusion()
-    trace = distiller.sparkle(contract={
-        'timeout': 0.5,
-        'tonics': {
-            '02.MockInfusion':{
-                'probes': ['is_running', 'is_finished'],
-                'stop_on_probe': {'is_running': True}
-            },
+    def __init__(self):
+        super().__init__()
+        self.init_count = getattr(self, "init_count", 0) + 1
+        self.peer_b = None
+
+    def ttse__on_start(self):
+        self.peer_b = CircularSingletonB()
+
+
+class CircularSingletonB(ttTonic):
+    _tt_flavor = {
+        "name": "CircB",
+        "scope": "SINGLETON",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.init_count = getattr(self, "init_count", 0) + 1
+        self.peer_a = None
+
+    def ttse__on_start(self):
+        self.peer_a = CircularSingletonA()
+
+
+class GlobalAuditSingleton(ttTonic):
+    _tt_flavor = {
+        "name": "AuditSingleton",
+        "scope": "SINGLETON",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def ttsc__record(self, msg):
+        self.events.append(msg)
+
+
+class SharedHardwareService(ttTonic):
+    _tt_flavor = {
+        "name": "I2CBusService",
+        "scope": "SERVICE",
+    }
+
+    def __init__(self, bus_id=1):
+        super().__init__()
+        self.init_runs = getattr(self, "init_runs", 0) + 1
+        self.bus_id = bus_id
+        self.registered_clients = []
+
+    def ttse__on_service_base_added(self, parcel):
+        self.registered_clients.append(parcel.client.name)
+        self.log(f"Service added client: {parcel.client.name}", markers=[f"ADDED_{parcel.client.name}"])
+
+    def ttse__on_finished(self):
+        self.log("I2CBusService auto-finished after last client left!", markers=["SERVICE_AUTO_CLOSED"])
+
+
+class BusClientTonic(ttTonic):
+    def __init__(self, name, bus_id_arg):
+        super().__init__(name=name)
+        self.bus_id_arg = bus_id_arg
+
+    def ttse__on_start(self):
+        self.audit = GlobalAuditSingleton()
+        self.bus = SharedHardwareService(bus_id=self.bus_id_arg)
+        self.audit.ttsc__record(f"{self.name}_started")
+
+
+class ServiceTestFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+        }
+
+    def creating_starting_tonics(self):
+        self.circ_a = CircularSingletonA()
+        self.circ_b = CircularSingletonB()
+        self.client_1 = BusClientTonic(name="Client_1", bus_id_arg=1)
+        self.client_2 = BusClientTonic(name="Client_2", bus_id_arg=99)
+
+
+def test_singletons_circular_init_and_orphaned_service_teardown():
+    app = ServiceTestFormula()
+    distiller = app.distiller
+
+    scenario = distiller.create_scenario("Service Client Lifecycle")
+
+    scenario.add_step("Client 1 Registered").expect(
+        tonic="I2CBusService",
+        on_log_marker="ADDED_Client_1",
+    )
+    scenario.add_step("Client 2 Registered").expect(
+        tonic="I2CBusService",
+        on_log_marker="ADDED_Client_2",
+    ).on_match(
+        dassert=[
+            ("init_runs", 1),
+            ("bus_id", 1),
+            ("registered_clients", ["Client_1", "Client_2"]),
+        ],
+        trigger_sparkle=("Client_1", "ttsc__finish", ()),
+    )
+
+    trace1 = scenario.execute(timeout_sec=2.0)
+    assert trace1.result() is True
+
+    assert app.circ_a is app.circ_b.peer_a
+    assert app.circ_b is app.circ_a.peer_b
+    assert app.circ_a.init_count == 1
+    assert app.circ_b.init_count == 1
+
+    srv = app.ledger.get_service("I2CBusService")
+    assert srv is not None
+
+    sc_mid = distiller.create_scenario("Finish Last Client")
+    app.client_2.ttsc__finish()
+
+    sc_mid.add_step("Service Auto-Closes on Last Client Exit").expect(
+        tonic="I2CBusService",
+        on_log_marker="SERVICE_AUTO_CLOSED",
+    )
+
+    trace2 = sc_mid.execute(timeout_sec=2.0)
+    assert trace2.result() is True
+
+    assert app.client_1.life_cycle == ttLC.FINISHED
+    assert app.client_2.life_cycle == ttLC.FINISHED
+    assert srv.life_cycle == ttLC.FINISHED
+    assert app.ledger.get_service("I2CBusService") is None
+
+    audit = app.ledger.get_singleton("AuditSingleton")
+    assert audit is not None
+    assert audit.life_cycle == ttLC.SPARKLING
+    assert audit.events == ["Client_1_started", "Client_2_started"]
+
+    app.finish_distilling(reset_framework=True)
+
+
+if __name__ == "__main__":
+    test_singletons_circular_init_and_orphaned_service_teardown()
+    print("Test 04 passed successfully!")
+```
+
+## `File: testing/_tasktonic/test_04a_service_client_lifecycle.py`
+```python
+# testing/tasktonic/test_04a_service_client_lifecycle.py
+from TaskTonic import ttFormula, ttLC, ttTonic
+
+
+class Serv(ttTonic):
+    _tt_flavor = {
+        "name": "Serv",
+        "scope": "SERVICE",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.active_users = []
+        self.total_add_count = 0
+        self.total_remove_count = 0
+
+    def ttse__on_start(self):
+        self.log("Service created and ready", markers=["SERV_CREATED"])
+
+    def ttse__on_service_base_added(self, parcel):
+        self.active_users.append(parcel.client.name)
+        self.total_add_count += 1
+        self.log(
+            f"Client connected: {parcel.client.name}",
+            markers=[f"CLIENT_ADDED_{parcel.client.name}", "CLIENT_ADDED"],
+            probes={"active_count": len(self.active_users)},
+        )
+
+    def ttse__on_remove_service_base(self, parcel):
+        if parcel.client.name in self.active_users:
+            self.active_users.remove(parcel.client.name)
+        self.total_remove_count += 1
+        self.log(
+            f"Client disconnected: {parcel.client.name}",
+            markers=[f"CLIENT_REMOVED_{parcel.client.name}", "CLIENT_REMOVED"],
+            probes={"active_count": len(self.active_users)},
+        )
+
+    def ttse__on_finished(self):
+        self.log("Service terminated", markers=["SERV_FINISHED"])
+
+
+class ServUser(ttTonic):
+    def __init__(self, name):
+        super().__init__(name=name)
+
+    def ttse__on_start(self):
+        self.serv = Serv()
+        self.log(f"{self.name} connected to Serv", markers=[f"{self.name}_ONLINE"])
+
+    def ttse__on_finished(self):
+        self.log(f"{self.name} finished", markers=[f"{self.name}_OFFLINE"])
+
+
+class MultiUserFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "screen_text",
+        }
+
+    def creating_starting_tonics(self):
+        self.user1 = ServUser(name="SUser_1")
+        self.user2 = ServUser(name="SUser_2")
+        self.user3 = ServUser(name="SUser_3")
+
+
+def test_service_three_clients_lifecycle_and_trace():
+    app = MultiUserFormula()
+    distiller = app.distiller
+
+    # =========================================================================
+    # SCENARIO 1: Startup & Registration of all 3 clients
+    # =========================================================================
+    sc_startup = distiller.create_scenario("Service Startup and 3-Client Connect")
+
+    sc_startup.add_step("Service Instantiation").expect(
+        tonic="Serv",
+        on_log_marker="SERV_CREATED",
+    )
+
+    sc_startup.add_step("User 1 Connect").expect(
+        tonic="Serv",
+        on_log_marker="CLIENT_ADDED_SUser_1",
+    )
+
+    sc_startup.add_step("User 2 Connect").expect(
+        tonic="Serv",
+        on_log_marker="CLIENT_ADDED_SUser_2",
+    )
+
+    sc_startup.add_step("User 3 Connect").expect(
+        tonic="Serv",
+        on_log_marker="CLIENT_ADDED_SUser_3",
+    ).on_match(
+        dassert=[
+            ("total_add_count", 3),
+            ("active_users", ["SUser_1", "SUser_2", "SUser_3"]),
+        ]
+    )
+
+    trace_startup = sc_startup.execute(timeout_sec=2.0)
+    assert trace_startup.result() is True
+
+    serv = app.ledger.get_service("Serv")
+    assert serv is not None
+    assert serv.life_cycle == ttLC.SPARKLING
+    assert len(serv.active_users) == 3
+
+    # =========================================================================
+    # SCENARIO 2: Disconnect User 1 (Service stays active)
+    # Volgorde in Catalyst FIFO: Eerst ttse__on_remove_service_base, dan ttse__on_finished
+    # =========================================================================
+    sc_close_1 = distiller.create_scenario("Disconnect User 1")
+
+    sc_close_1.add_step("Service Receives User 1 Disconnect").expect(
+        tonic="Serv",
+        on_log_marker="CLIENT_REMOVED_SUser_1",
+    ).on_match(
+        dassert=[
+            ("total_remove_count", 1),
+            ("active_users", ["SUser_2", "SUser_3"]),
+        ]
+    )
+
+    sc_close_1.add_step("User 1 Offline").expect(
+        tonic="SUser_1",
+        on_log_marker="SUser_1_OFFLINE",
+    )
+
+    app.user1.ttsc__finish()
+    trace_close_1 = sc_close_1.execute(timeout_sec=2.0)
+    assert trace_close_1.result() is True
+    assert app.user1.life_cycle == ttLC.FINISHED
+    assert serv.life_cycle == ttLC.SPARKLING
+
+    # =========================================================================
+    # SCENARIO 3: Disconnect User 2 (Service stays active)
+    # =========================================================================
+    sc_close_2 = distiller.create_scenario("Disconnect User 2")
+
+    sc_close_2.add_step("Service Receives User 2 Disconnect").expect(
+        tonic="Serv",
+        on_log_marker="CLIENT_REMOVED_SUser_2",
+    ).on_match(
+        dassert=[
+            ("total_remove_count", 2),
+            ("active_users", ["SUser_3"]),
+        ]
+    )
+
+    sc_close_2.add_step("User 2 Offline").expect(
+        tonic="SUser_2",
+        on_log_marker="SUser_2_OFFLINE",
+    )
+
+    app.user2.ttsc__finish()
+    trace_close_2 = sc_close_2.execute(timeout_sec=2.0)
+    assert trace_close_2.result() is True
+    assert app.user2.life_cycle == ttLC.FINISHED
+    assert serv.life_cycle == ttLC.SPARKLING
+
+    # =========================================================================
+    # SCENARIO 4: Disconnect User 3 (Orphaned Service Auto-Closes)
+    # =========================================================================
+    sc_close_3 = distiller.create_scenario("Disconnect User 3 and Teardown Service")
+
+    sc_close_3.add_step("Service Receives User 3 Disconnect").expect(
+        tonic="Serv",
+        on_log_marker="CLIENT_REMOVED_SUser_3",
+    ).on_match(
+        dassert=[
+            ("total_remove_count", 3),
+            ("active_users", []),
+        ]
+    )
+
+    sc_close_3.add_step("User 3 Offline").expect(
+        tonic="SUser_3",
+        on_log_marker="SUser_3_OFFLINE",
+    )
+
+    sc_close_3.add_step("Service Auto-Closes on Zero Clients").expect(
+        tonic="Serv",
+        on_log_marker="SERV_FINISHED",
+    )
+
+    app.user3.ttsc__finish()
+    trace_close_3 = sc_close_3.execute(timeout_sec=2.0)
+    assert trace_close_3.result() is True
+
+    # Final structural verification
+    assert app.user3.life_cycle == ttLC.FINISHED
+    assert serv.life_cycle == ttLC.FINISHED
+    assert app.ledger.get_service("Serv") is None
+
+    # Assemble and export full sequence living documentation
+    full_trace = trace_startup + trace_close_1 + trace_close_2 + trace_close_3
+    doc = (
+        full_trace.create_doc("Service Multi-Client Lifecycle Verification")
+        .add_header("Complete Lifecycle Sequence: Serv & SUser (1..3)", level=2)
+        .add_text("Verifies instantiation, incremental client registration, single unsubscriptions, and auto-teardown.")
+        .add_step_summary_table(title="Lifecycle Steps")
+        .add_sequence_diagram(tonics=["MultiUserFormula", "SUser_1", "SUser_2", "SUser_3", "Serv"])
+    )
+    doc.save("service_client_lifecycle_report.md")
+
+    app.finish_distilling(reset_framework=True)
+
+
+if __name__ == "__main__":
+    test_service_three_clients_lifecycle_and_trace()
+    print("Test passed successfully!")
+```
+
+## `File: testing/_tasktonic/test_05_timers_and_virtual_time.py`
+```python
+# test_05_timers_and_virtual_time.py
+from TaskTonic import (
+    ttFormula,
+    ttTimerPausing,
+    ttTimerRepeat,
+    ttTimerSingleShot,
+    ttTonic,
+)
+
+
+class TimerShowcaseTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="TimerTonic")
+        self.repeat_ticks = 0
+        self.watchdog_triggered = False
+        self.pausing_triggered = False
+
+    def ttse__on_start(self):
+        self.watchdog = ttTimerSingleShot(seconds=10.0, name="watchdog")
+        self.repeater = ttTimerRepeat(seconds=3.0, name="heartbeat")
+        self.pauser = ttTimerPausing(seconds=10.0, name="pausable_job")
+        self.log("Timers initialized", markers=["TIMERS_READY"])
+
+    def ttsc__feed_watchdog_and_pause_job(self):
+        self.watchdog.restart()
+        self.pauser.pause()
+        self.log("Watchdog fed and job paused at t=6s", markers=["FED_AND_PAUSED"])
+
+    def ttsc__resume_job(self):
+        self.pauser.resume()
+        self.log("Job resumed", markers=["JOB_RESUMED"])
+
+    def ttse__on_heartbeat(self, info):
+        self.repeat_ticks += 1
+        self.log(
+            f"Heartbeat #{self.repeat_ticks}",
+            markers=[f"HB_{self.repeat_ticks}"],
+            probes={"tick": self.repeat_ticks},
+        )
+
+    def ttse__on_watchdog(self, info):
+        self.watchdog_triggered = True
+        self.log("Watchdog expired!", markers=["WATCHDOG_BARKED"])
+
+    def ttse__on_pausable_job(self, info):
+        self.pausing_triggered = True
+        self.log("Pausable job completed!", markers=["PAUSABLE_DONE"])
+
+
+class TimerTestFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+        }
+
+    def creating_starting_tonics(self):
+        self.t_tonic = TimerShowcaseTonic()
+
+
+def test_watchdog_repeat_and_pausing_timers_in_virtual_time():
+    app = TimerTestFormula()
+    distiller = app.distiller
+
+    scenario = distiller.create_scenario("Deterministic Timer Suite")
+
+    scenario.add_step("Start & Advance 6s").expect(
+        tonic="TimerTonic",
+        on_log_marker="TIMERS_READY",
+    ).on_match(
+        fast_forward_sec=6.0,
+    )
+
+    scenario.add_step("At t=6s: Trigger Feed & Pause").expect(
+        tonic="TimerTonic",
+        on_log_marker="HB_2",
+    ).on_match(
+        trigger_sparkle=("TimerTonic", "ttsc__feed_watchdog_and_pause_job", ()),
+    )
+
+    scenario.add_step("Once Paused at t=6s, Advance 10s to t=16s").expect(
+        tonic="TimerTonic",
+        on_log_marker="FED_AND_PAUSED",
+    ).on_match(
+        fast_forward_sec=10.0,
+    )
+
+    scenario.add_step("Watchdog Expires at t=16s, Resume Pauser").expect(
+        tonic="TimerTonic",
+        on_log_marker="WATCHDOG_BARKED",
+    ).on_match(
+        dassert=[
+            ("watchdog_triggered", True),
+            ("pausing_triggered", False),
+        ],
+        trigger_sparkle=("TimerTonic", "ttsc__resume_job", ()),
+    )
+
+    scenario.add_step("Advance 6s after Resume").expect(
+        tonic="TimerTonic",
+        on_log_marker="JOB_RESUMED",
+    ).on_match(
+        fast_forward_sec=6.0,
+    )
+
+    scenario.add_step("Pausable Job Fires 6s After Resume").expect(
+        tonic="TimerTonic",
+        on_log_marker="PAUSABLE_DONE",
+    ).on_match(
+        dassert=[
+            ("pausing_triggered", True),
+            ("repeat_ticks", (">=", 5)),
+        ]
+    )
+
+    trace = scenario.execute(timeout_sec=2.0)
+    assert trace.result() is True
+
+    tonic = app.t_tonic
+    assert len(tonic.catalyst.drops) > 0
+    tonic.finish()
+    app.finish_distilling()
+    assert len(tonic.catalyst.drops) == 0
+
+    app.reset_framework()
+
+
+if __name__ == "__main__":
+    test_watchdog_repeat_and_pausing_timers_in_virtual_time()
+    print("Test 05 passed successfully!")
+```
+
+## `File: testing/_tasktonic/test_06_multi_catalyst_and_store.py`
+```python
+# test_06_multi_catalyst_and_store.py
+from TaskTonic import ttFormula, ttShutdownMode, ttStore, ttStoreWatch, ttTonic
+
+
+class BackgroundWorkerTonic(ttTonic):
+    _tt_flavor = {
+        "catalyst": {
+            "name": "BgWorkerCatalyst",
+            "shutdown_mode": ttShutdownMode.DEPLETING,
         },
+    }
+
+    def ttsc__process_payload(self, payload_dict, reply_target):
+        payload_dict["numbers"].append(999)
+        payload_dict["mutated_by_worker"] = True
+        reply_target.ttse__on_worker_finished(payload_dict["numbers"])
+        self.finish()
+
+
+class MainCoordinatorTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="Coordinator")
+        self.store = ttStore("app_store")
+        self.original_payload = {"numbers": [1, 2, 3]}
+        self.worker_result = None
+        self.external_store_updates = []
+        self.extracted_snapshots = []
+
+    def ttse__on_start(self):
+        ttStoreWatch(
+            self.store.at("audio/volume"),
+            on_trigger=self.ttse__on_volume_changed,
+            ignore_source="ui_slider",
+        )
+
+        ttStoreWatch(
+            self.store.at("sensors").pick("name", "unit", "value", prefix="temp"),
+            on_trigger=self.ttse__on_sensor_snapshot,
+        )
+
+        self.worker = BackgroundWorkerTonic(name="BgWorker")
+        self.worker.ttsc__process_payload(self.original_payload, self)
+
+    def ttse__on_worker_finished(self, result_list):
+        self.worker_result = result_list
+
+        with self.store.source("ui_slider"):
+            self.store.set("audio/volume", 50)
+
+        with self.store.source("remote_api"):
+            self.store.set("audio/volume", 85)
+
+            sensors = self.store.at("sensors")
+            with self.store.group():
+                sensors.set("temp#/name", "Kitchen Sensor")
+                sensors.set("temp./unit", "C")
+                sensors.set("temp./value", 22.4)
+
+    def ttse__on_volume_changed(self, parcel):
+        self.external_store_updates.append((parcel.val, parcel.source))
+
+    def ttse__on_sensor_snapshot(self, parcel):
+        self.extracted_snapshots.append((parcel.path, parcel.val))
+        self.log("Store & Worker checks complete", markers=["ALL_DONE"])
+
+
+class MultiCatStoreFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+        }
+
+    def creating_starting_tonics(self):
+        self.coord = MainCoordinatorTonic()
+
+
+def test_cross_catalyst_safe_copy_and_reactive_store():
+    app = MultiCatStoreFormula.brew()
+    distiller = app.distiller
+
+    scenario = distiller.create_scenario("Multi-Catalyst & Store Scenario")
+    scenario.add_step("Wait for Worker and Store Snapshot").expect(
+        tonic="Coordinator",
+        on_log_marker="ALL_DONE",
+    ).and_expect(
+        tonic="Coordinator",
+        on_sparkle="ttse__on_volume_changed",
+    ).on_match(
+        dassert=[
+            ("original_payload", {"numbers": [1, 2, 3]}),
+            ("worker_result", [1, 2, 3, 999]),
+            ("external_store_updates", [(85, "remote_api")]),
+        ]
+    )
+
+    trace = scenario.execute(timeout_sec=2.0)
+    assert trace.result() is True
+
+    assert len(app.coord.extracted_snapshots) == 1
+    snap_path, snap_dict = app.coord.extracted_snapshots[0]
+    assert snap_path == "sensors/temp#0"
+    assert snap_dict == {"name": "Kitchen Sensor", "unit": "C", "value": 22.4}
+
+    app.finish_distilling(reset_framework=True)
+
+
+def test_production_null_distiller_zero_overhead_mode():
+    class QuickProdTonic(ttTonic):
+        def ttse__on_start(self):
+            self.log("This log is a no-op in distiller='off' mode")
+            self.finish()
+
+    class ProdFormula(ttFormula):
+        def creating_formula(self):
+            return {
+                "tasktonic/distiller": "off",
+            }
+
+        def creating_starting_tonics(self):
+            self.worker = self.mark_crucial(QuickProdTonic(name="ProdWorker"))
+
+    app = ProdFormula.brew()
+
+    assert app.ledger.get_catalyst("DistillerCatalyst") is None
+
+    app.sparkle()
+
+    assert app.worker._resolved_log_mode == "STEALTH"
+    assert app.worker.distiller is app.distiller
+    assert app.worker.life_cycle.is_finished() is True
+    assert app.life_cycle.is_finished() is True
+
+    app.reset_framework()
+```
+
+## `File: testing/_tasktonic/test_07_syntax_and_flavor_validation.py`
+```python
+# test_07_syntax_and_flavor_validation.py
+import pytest
+from TaskTonic import ttFormula, ttLC, ttTonic
+from TaskTonic.ttTonicSparkleMixin import TaskTonicSyntaxError
+
+
+def test_legacy_flags_and_flavor_schema_validation():
+    with pytest.raises(TaskTonicSyntaxError, match="Legacy Syntax Error"):
+        class LegacyFlagTonic(ttTonic):
+            _tt_is_service = "old_service"
+
+    with pytest.raises(TaskTonicSyntaxError, match="Unknown key 'invalid_key'"):
+        class UnknownFlavorKeyTonic(ttTonic):
+            _tt_flavor = {
+                "invalid_key": True,
+            }
+
+    with pytest.raises(TaskTonicSyntaxError, match="Invalid value 'LOUD'"):
+        class InvalidLogModeTonic(ttTonic):
+            _tt_flavor = {
+                "log_mode": "LOUD",
+            }
+
+    with pytest.raises(TaskTonicSyntaxError, match="Invalid value 'GLOBAL'"):
+        class InvalidScopeTonic(ttTonic):
+            _tt_flavor = {
+                "scope": "GLOBAL",
+            }
+
+    with pytest.raises(TaskTonicSyntaxError, match="must be of correct type"):
+        class InvalidCatalystTypeTonic(ttTonic):
+            _tt_flavor = {
+                "catalyst": {
+                    "name": 12345,
+                },
+            }
+
+
+def test_sparkle_method_naming_syntax_validation():
+    with pytest.raises(TaskTonicSyntaxError, match="is missing '__'"):
+        class MissingDunderTonic(ttTonic):
+            def ttsc_do_something(self):
+                pass
+
+    with pytest.raises(TaskTonicSyntaxError, match="has multiple '__'"):
+        class MultipleDunderTonic(ttTonic):
+            def ttsc_idle__sub__action(self):
+                pass
+
+    with pytest.raises(TaskTonicSyntaxError, match="uses an unknown TaskTonic prefix"):
+        class UnknownPrefixTonic(ttTonic):
+            def ttxyz__action(self):
+                pass
+
+
+def test_mro_flavor_inheritance_missing_super_init_and_tt_direct():
+    class BaseConfiguredTonic(ttTonic):
+        _tt_flavor = {
+            "log_mode": "QUIET",
+            "name": "BaseName",
+        }
+
+        def ttsc__compute_sync(self, x, y):
+            return x + y
+
+    class SubConfiguredTonic(BaseConfiguredTonic):
+        _tt_flavor = {
+            "name": "OverriddenSubName",
+        }
+
+        def __init__(self, custom_val):
+            # INTENTIONALLY OMIT super().__init__() to test _wrap_subclass_init safety net!
+            self.custom_val = custom_val
+            self.sync_result = None
+
+        def ttse__on_start(self):
+            self.sync_result = self.tt_direct("ttsc__compute_sync", 15, 27)
+            self.log("SubTonic started", markers=["SUB_STARTED"])
+
+    class ValidationFormula(ttFormula):
+        def creating_formula(self):
+            return {
+                "tasktonic/distiller": "testing",
+                "tasktonic/distiller/real_time": False,
+            }
+
+        def creating_starting_tonics(self):
+            self.sub = SubConfiguredTonic(custom_val="hello")
+
+    assert SubConfiguredTonic._resolved_flavor["log_mode"] == "QUIET"
+    assert SubConfiguredTonic._resolved_flavor["name"] == "OverriddenSubName"
+
+    app = ValidationFormula()
+    distiller = app.distiller
+
+    scenario = distiller.create_scenario("Verify Init Safety Net & tt_direct")
+    scenario.add_step("Wait Sub Started").expect(
+        tonic="OverriddenSubName",
+        on_log_marker="SUB_STARTED",
+    ).on_match(
+        dassert=[
+            ("name", "OverriddenSubName"),
+            ("custom_val", "hello"),
+            ("life_cycle", ttLC.SPARKLING),
+            ("sync_result", 42),
+        ]
+    )
+
+    trace = scenario.execute(timeout_sec=2.0)
+    assert trace.result() is True
+
+    # Configured log_mode was QUIET, promoted to FULL in testing mode
+    assert app.sub._configured_log_mode == "QUIET"
+    assert app.sub._resolved_log_mode == "FULL"
+
+    with pytest.raises(AttributeError, match="not found"):
+        app.sub.tt_direct("ttsc__non_existent")
+
+    app.finish_distilling(reset_framework=True)
+
+
+if __name__ == "__main__":
+    test_legacy_flags_and_flavor_schema_validation()
+    test_sparkle_method_naming_syntax_validation()
+    test_mro_flavor_inheritance_missing_super_init_and_tt_direct()
+    print("Test 07 passed successfully!")
+```
+
+## `File: testing/_tasktonic/test_08a_store_static.py`
+```python
+# test_08a_store_static.py
+import threading
+from typing import List
+import pytest
+
+from TaskTonic import ttStore
+
+
+def test_static_basic_get_set_and_brackets():
+    store = ttStore()
+    store["machine/status"] = "idle"
+    store["machine/temp"] = 21.5
+
+    assert store["machine/status"] == "idle"
+    assert store.get("machine/temp") == 21.5
+    assert store["machine/unknown"] is None
+    assert store.get("machine/unknown", default=99) == 99
+
+    assert "machine/status" in store
+    del store["machine/status"]
+    assert store["machine/status"] is None
+
+
+def test_static_node_navigation_and_caching():
+    store = ttStore()
+    node_a = store.at("devices/motors/motor_1")
+    node_b = store.at("/devices/motors/motor_1/")
+
+    assert node_a is node_b
+    assert node_a.path == "devices/motors/motor_1"
+    assert node_b.path == "devices/motors/motor_1"
+    assert node_a.key == "motor_1"
+    assert node_a.parent.path == "devices/motors"
+    assert store.at("top").parent.path == ""
+
+    node_a.set("active")
+    node_a["rpm"] = 1500
+    node_a.set("current", 3.2)
+
+    assert node_a.get() == "active"
+    assert node_a.get(".") == "active"
+    assert node_a["."] == "active"
+    assert node_a[""] == "active"
+    assert node_a["rpm"] == 1500
+    assert node_a.get("current") == 3.2
+    assert store["devices/motors/motor_1/rpm"] == 1500
+
+    popped = node_a.pop("current")
+    assert popped == 3.2
+    assert node_a["current"] is None
+
+
+def test_static_set_vs_update_and_batches():
+    store = ttStore()
+    store.set({
+        "config/host": "localhost",
+        "config/port": 8080,
     })
+    store.set((
+        ("config/debug", True),
+        ("config/retries", 3),
+    ))
 
-    assert 'contract_met' in trace['stop_condition']
-    distiller.md_add_mermaid_flow(trace)
-    distiller.md_add_ledger()
+    assert store["config/host"] == "localhost"
+    assert store["config/retries"] == 3
 
-    child_tonic = distiller.ledger.get_tonic_by_name('02.MockInfusion')
-    assert child_tonic is not None
+    store.update("config/port", 9090)
+    store.update("config/non_existent", "ignored")
 
-    if not child_tonic.is_running:
-        pytest.fail("Child infusion did not start.")
+    assert store["config/port"] == 9090
+    assert "config/non_existent" not in store
 
-    # Finish the parent DUT
-    dut.ttsc__dut_finish()
+    cfg = store.at("config")
+    cfg.update({"host": "127.0.0.1", "missing_field": 123})
+    assert cfg["host"] == "127.0.0.1"
+    assert cfg["missing_field"] is None
 
-    # Wait until the catalyst runs out of things to do or the DUT finishes
-    trace = distiller.sparkle(contract={
-        'timeout': 0.5,
-        'tonics': {
-            '02.MockInfusion': {
-                'probes': ['is_running', 'is_finished'],
-            },
+    cfg.set({"host": "localhost", "missing_field": 123})
+    assert cfg["host"] == "localhost"
+    assert cfg["missing_field"] == 123
+
+
+def test_static_hybrid_nodes_smart_lists_and_dot_value():
+    store = ttStore()
+    motor = store.at("machine/motor")
+    motor.set((
+        (".", "Brushless_V2"),
+        ("rpm", 3000),
+        ("temp", 45.5),
+    ))
+
+    assert motor.get() == "Brushless_V2"
+    assert motor["."] == "Brushless_V2"
+    assert motor[""] == "Brushless_V2"
+    assert motor["rpm"] == 3000
+    assert motor["temp"] == 45.5
+
+    snap = motor.pick(".", "rpm", "temp").get()
+    assert snap == {
+        ".": "Brushless_V2",
+        "rpm": 3000,
+        "temp": 45.5,
+    }
+
+    # Verify pick("**") returns full subtree including '.'
+    assert motor.pick("**").get() == {
+        ".": "Brushless_V2",
+        "rpm": 3000,
+        "temp": 45.5,
+    }
+    assert motor.dict() == {
+        ".": "Brushless_V2",
+        "rpm": 3000,
+        "temp": 45.5,
+    }
+
+    users = store.at("users")
+    users.set("#/name", "Alice")
+    users.set("./role", "Admin")
+    users.set("#/name", "Bob")
+    users.set("./role", "User")
+
+    assert store["users/#0/name"] == "Alice"
+    assert store["users/#0/role"] == "Admin"
+    assert store["users/#1/name"] == "Bob"
+
+    sensors = store.at("hardware")
+    s0 = sensors.append(prefix="sensor", value="PressureSensor")
+    s0["unit"] = "bar"
+    assert s0.key == "sensor#0"
+    assert s0.get() == "PressureSensor"
+
+    # Hybrid dict in append() and extend()
+    s_hybrid = sensors.append().set({".": "punt", "leaf": 1})
+    assert s_hybrid.get() == "punt"
+    assert s_hybrid["leaf"] == 1
+
+    sensors.extend(["Flow1", {".": "Flow2", "leaf": 2}], prefix="flow")
+    assert store["hardware/flow#0"] == "Flow1"
+    assert store["hardware/flow#1"] == "Flow2"
+    assert store["hardware/flow#1/leaf"] == 2
+
+    deep_node = store.at("hardware/sensor#0/calibration/offset")
+    assert deep_node.list_root is not None
+    assert deep_node.list_root.path == "hardware/sensor#0"
+
+    list_test = store.at("nat_sort")
+    for i in range(12):
+        list_test.append("item", i)
+    keys = list_test.children_keys(prefix="item")
+    assert keys[2] == "item#2"
+    assert keys[10] == "item#10"
+
+
+def test_static_refer_aliasing_and_circular_detection():
+    store = ttStore()
+    store["devices/zigbee/lamp#0/on"] = True
+    store["devices/zigbee/lamp#0/bri"] = 75
+    store["devices/zigbee/lamp#1/on"] = False
+    store["devices/zigbee/lamp#1/bri"] = 20
+
+    kitchen = store.at("rooms/kitchen/light").refer("devices/zigbee/lamp#0")
+    assert kitchen["on"] is True
+    assert kitchen["bri"] == 75
+
+    # Verify parent subtree dict() and store.dumps(path) expand nested referrals
+    rooms_dict = store.at("rooms").dict()
+    assert rooms_dict == {
+        "kitchen/light/bri": 75,
+        "kitchen/light/on": True,
+    }
+    assert "kitchen/light/bri = 75" in store.dumps("rooms")
+
+    kitchen["bri"] = 90
+    assert store["devices/zigbee/lamp#0/bri"] == 90
+
+    kitchen.refer("devices/zigbee/lamp#1")
+    assert kitchen["on"] is False
+    assert kitchen["bri"] == 20
+
+    store.at("link/a").refer("link/b")
+    with pytest.raises(ValueError, match="Circular referral"):
+        store.at("link/b").refer("link/a")
+
+
+def test_static_pick_collections_relative_batches_and_deep_scans():
+    store = ttStore()
+    lights = store.at("devices/lights")
+
+    lights.append("lamp")
+    lights.append("lamp")
+    lights.append("lamp")
+
+    # Relative batch write under 'api' across all items in collection
+    lights.pick("api").set((
+        ("on", True),
+        ("brightness", 80),
+    ))
+
+    assert store["devices/lights/lamp#0/api/on"] is True
+    assert store["devices/lights/lamp#0/api/brightness"] == 80
+    assert store["devices/lights/lamp#1/api/brightness"] == 80
+
+    store["devices/lights/lamp#2/api/color"] = "#FF0000"
+
+    # Update only modifies existing paths
+    lights.pick("api/color").update("#00FF00")
+    assert store["devices/lights/lamp#0/api/color"] is None
+    assert store["devices/lights/lamp#2/api/color"] == "#00FF00"
+
+    snap = lights.pick("api/on", "api/color").get(default={"api/color": "white"})
+    assert snap["lamp#0"] == {"api/on": True, "api/color": "white"}
+    assert snap["lamp#2"] == {"api/on": True, "api/color": "#00FF00"}
+
+    # Root and intermediate deep wildcard scans ('**/ui/**' and '**')
+    store["devices/lights/lamp#0/ui/widget"] = "slider"
+    store["rooms/living/ui/theme"] = "dark"
+
+    root_ui = store.pick("**/ui/**").get()
+    assert root_ui.get("devices/lights/lamp#0/ui/widget") == "slider"
+    assert root_ui.get("rooms/living/ui/theme") == "dark"
+
+    dev_scan = store.at("devices").pick("**/ui/**").get()
+    assert dev_scan.get("lights/lamp#0/ui/widget") == "slider"
+    assert "rooms/living/ui/theme" not in dev_scan
+
+    full_dict = store.pick("**").get()
+    assert full_dict == store.dict()
+    assert full_dict["rooms/living/ui/theme"] == "dark"
+
+
+def test_static_thread_safety_concurrent_operations():
+    store = ttStore()
+    errors: List[Exception] = []
+
+    def worker(worker_id: int):
+        try:
+            node = store.at(f"concurrent/worker_{worker_id}")
+            for i in range(100):
+                node[f"key_{i}"] = i
+                _ = node.get(f"key_{i}")
+                _ = store.at("concurrent").pick("*").get()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(w,)) for w in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(errors) == 0
+```
+
+## `File: testing/_tasktonic/test_08b_store_service.py`
+```python
+# test_08b_store_service.py
+from typing import Any, List
+import pytest
+
+from TaskTonic import (
+    RangeTrigger,
+    ttCatalyst,
+    ttFormula,
+    ttShutdownMode,
+    ttStore,
+    ttStoreCollector,
+    ttStoreParcel,
+    ttStoreProcessor,
+    ttStoreWatch,
+    ttTonic,
+)
+
+
+# ==============================================================================
+# TEST 1: Named Store Singleton, Arity, State Routing, Group Batching & Pick '.'
+# ==============================================================================
+class StoreSubscriberTonic(ttTonic):
+    def __init__(self, name="SubClient"):
+        super().__init__(name=name)
+        self.store = ttStore("Store")
+        self.events: List[ttStoreParcel] = []
+        self.state_events: List[str] = []
+        self.plain_hits: int = 0
+        self.opt_values: List[Any] = []
+        self.last_val: Any = None
+        self.last_count: int = 0
+
+    def ttse__on_start(self):
+        self.to_state("IDLE")
+        self.log("Subscriber ready", markers=["CLIENT_READY"])
+
+    def ttsc__setup_arity_and_state_subs(self):
+        self.store["sensors/room#0/temp"] = 20.0
+        ttStoreWatch(self.store.at("sensors/room#0/temp"), name="temp", trigger_now=True)
+        ttStoreWatch(self.store.at("triggers/bell"), name="plain_bell")
+        ttStoreWatch(self.store.at("triggers/opt"), name="opt_bell")
+        ttStoreWatch(self.store.at("data/stream"), name="stream")
+
+    def ttsc__switch_state(self, target_state: str):
+        self.to_state(target_state)
+
+    def ttsc__fire_arity_and_state_writes(self):
+        self.store["triggers/bell"] = "DING"
+        self.store["triggers/opt"] = "OPT_PAYLOAD"
+        self.store["data/stream"] = 100
+
+    def ttsc__fire_paused_stream_write(self):
+        self.store["data/stream"] = 200
+
+    def ttsc__setup_group_and_pick_subs(self):
+        ttStoreWatch(
+            self.store.at("motors"),
+            name="custom",
+            recursive=True,
+            ignore_source="ui_slider",
+        )
+        motor = self.store.at("machine/motor")
+        motor.set((
+            (".", "Motor_V3"),
+            ("rpm", 2800),
+            ("temp", 42.0),
+        ))
+        ttStoreWatch(motor.pick(".", "rpm", "temp"), name="motor_snap", trigger_now=True)
+
+    def ttsc__fire_grouped_writes(self):
+        with self.store.source("ui_slider"):
+            self.store["motors/m1"] = 100
+
+        with self.store.group(notify=False):
+            self.store["motors/m1"] = 200
+            self.store["motors/m2"] = 300
+
+        with self.store.group(source_id="plc"):
+            self.store["motors/m1"] = 250
+            self.store["motors/m2"] = 350
+            self.store["motors/m3"] = 450
+
+    def ttse__on_plain_bell(self):
+        self.plain_hits += 1
+        self.log("Plain bell rang", markers=["BELL_PLAIN"])
+
+    def ttse__on_store_temp(self, parcel: ttStoreParcel):
+        self.events.append(parcel)
+        self.last_val = parcel.parcel
+        self.log(
+            f"Temp event: {parcel.val}",
+            markers=["TEMP_EV"],
+            probes={"temp": parcel.val, "source": parcel.source},
+        )
+
+    def ttse__on_opt_bell(self, parcel=None):
+        val = parcel.val if parcel is not None else None
+        self.opt_values.append(val)
+        self.log("Opt bell rang", markers=["BELL_OPT"])
+
+    def ttse_ACTIVE__on_stream(self, parcel: ttStoreParcel):
+        entry = f"ACTIVE:{parcel.val}"
+        self.state_events.append(entry)
+        self.log(entry, markers=["STREAM_ACTIVE"])
+
+    def ttse_PAUSED__on_stream(self, parcel: ttStoreParcel):
+        entry = f"PAUSED:{parcel.val}"
+        self.state_events.append(entry)
+        self.log(entry, markers=["STREAM_PAUSED"])
+
+    def ttse__on_custom(self, parcel: ttStoreParcel):
+        self.events.append(parcel)
+        self.last_val = parcel.val
+        self.last_count = parcel.count
+        self.log(
+            f"Custom event count={parcel.count}",
+            markers=["CUSTOM_EV"],
+            probes={"val": parcel.val, "count": parcel.count},
+        )
+
+    def ttse__on_motor_snap(self, parcel: ttStoreParcel):
+        self.events.append(parcel)
+        self.last_val = parcel.val
+        self.log("Motor snapshot", markers=["MOTOR_SNAP"])
+
+
+class StoreCoreReactiveFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.store = ttStore("Store")
+        self.client = StoreSubscriberTonic(name="SubClient")
+
+
+def test_store_arity_states_groups_and_picks():
+    app = StoreCoreReactiveFormula()
+
+    scenario = (
+        app.distiller.create_scenario("Store Arity, State Routing & Group Batching")
+        .add_step("Client Ready")
+            .expect(tonic="SubClient", on_state="IDLE")
+            .on_match(
+                trigger_sparkle=[
+                    ("SubClient", "ttsc__switch_state", ("ACTIVE",)),
+                    ("SubClient", "ttsc__setup_arity_and_state_subs", ()),
+                ],
+            )
+            .end_step()
+        .add_step("Verify Init Temp & Fire Writes")
+            .expect(tonic="SubClient", on_log_marker="TEMP_EV")
+            .on_match(
+                dassert=[
+                    ("last_val", 20.0),
+                    ("@Store[sensors/room#0/temp]", 20.0),
+                ],
+                trigger_sparkle=("SubClient", "ttsc__fire_arity_and_state_writes", ()),
+            )
+            .end_step()
+        .add_step("Verify ACTIVE Stream & Arity")
+            .expect(tonic="SubClient", on_log_marker="STREAM_ACTIVE")
+            .on_match(
+                dassert=[
+                    ("plain_hits", 1),
+                    ("opt_values", ["OPT_PAYLOAD"]),
+                    ("state_events", ["ACTIVE:100"]),
+                ],
+                trigger_sparkle=[
+                    ("SubClient", "ttsc__switch_state", ("PAUSED",)),
+                    ("SubClient", "ttsc__fire_paused_stream_write", ()),
+                ],
+            )
+            .end_step()
+        .add_step("Verify PAUSED Stream")
+            .expect(tonic="SubClient", on_log_marker="STREAM_PAUSED")
+            .on_match(
+                dassert=("state_events", ["ACTIVE:100", "PAUSED:200"]),
+                trigger_sparkle=[
+                    ("SubClient", "ttsc__setup_group_and_pick_subs", ()),
+                    ("SubClient", "ttsc__fire_grouped_writes", ()),
+                ],
+            )
+            .end_step()
+        .add_step("Verify Motor Snapshot")
+            .expect(tonic="SubClient", on_log_marker="MOTOR_SNAP")
+            .on_match(
+                dassert=[
+                    ("events[-1][.]", "Motor_V3"),
+                    ("events[-1][rpm]", 2800),
+                    ("events[-1][temp]", 42.0),
+                ],
+            )
+            .end_step()
+        .add_step("Verify Consolidated Batch")
+            .expect(
+                tonic="SubClient",
+                on_log_marker="CUSTOM_EV",
+                check=("last_count", 3),
+            )
+            .on_match(
+                dassert=[
+                    ("last_count", 3),
+                    ("last_val", 450),
+                    ("@Store[motors/m3]", 450),
+                ],
+            )
+            .end_step()
+    )
+
+    trace = scenario.execute(timeout_sec=2.0)
+    assert trace.result() is True
+    app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 2: Filters, Virtual-Time Collector Modes (Throttle, Periodic, Batch, Stale)
+#         & ttStoreProcessor (also on a dedicated background Catalyst)
+# ==============================================================================
+class CollectorAndProcessorClient(ttTonic):
+    def __init__(self, name="FilterClient", proc_catalyst=None):
+        super().__init__(name=name)
+        self.store = ttStore("Store")
+        self.proc_catalyst = proc_catalyst
+        self.pulse_count = 0
+        self.adc_vals: List[float] = []
+        self.alarm_vals: List[float] = []
+        self.filter_vals: List[float] = []
+        self.throttle_events: List[ttStoreParcel] = []
+        self.periodic_events: List[ttStoreParcel] = []
+        self.batch_events: List[ttStoreParcel] = []
+        self.stale_count = 0
+        self.power_val: float = 0.0
+
+    def ttse__on_start(self):
+        ttStoreWatch(self.store.at("io/button"), name="btn", pulse=True)
+        ttStoreWatch(self.store.at("io/adc"), name="adc", delta=1.0)
+        ttStoreWatch(
+            self.store.at("boiler/pressure"),
+            name="alarm",
+            filter=RangeTrigger(max_val=5.0, hysteresis=0.5, edge_only=True),
+        )
+        ttStoreWatch(
+            self.store.at("safety/temp"),
+            name="high_temp",
+            filter=(">=", 80.0),
+            edge_only=True,
+        )
+
+        # Virtual-time Throttle Collector (1.0s cooldown)
+        self.throttle_col = ttStoreCollector(
+            self.store.at("fast/sensor"),
+            name="throttled",
+            mode="throttle",
+            interval=1.0,
+            maxlen=100,
+        )
+
+        # Periodic Collector (0.5s, ringbuffer=5, tracks dropped items)
+        self.periodic_col = ttStoreCollector(
+            self.store.at("fast/scope"),
+            name="scope",
+            pulse=True,
+            mode="periodic",
+            interval=0.5,
+            maxlen=5,
+            only_if_changed=True,
+        )
+
+        # Lossless Drain Batch Collector (batch_size=3)
+        self.batch_col = ttStoreCollector(
+            self.store.at("logs/stream"),
+            name="log_batch",
+            pulse=True,
+            mode="batch",
+            batch_size=3,
+            maxlen=None,
+            drain=True,
+        )
+
+        # Stale Watchdog (fires after 2.0s without updates)
+        self.stale_watch = ttStoreWatch(
+            self.store.at("io/heartbeat"),
+            name="hb_stale",
+            mode="stale",
+            interval=2.0,
+            edge_only=True,
+        )
+
+        # One-liner ttStoreProcessor (voltage * current -> power)
+        self.motor = self.store.at("drive/motor#0")
+        self.motor.set({"voltage": 24.0, "current": 0.0})
+        self.power_proc = ttStoreProcessor(
+            source=self.motor.pick("voltage", "current"),
+            target=self.motor.at("power"),
+            func=lambda p: round((p["voltage"] or 0.0) * (p["current"] or 0.0), 2),
+            name="PowerProc",
+            catalyst=self.proc_catalyst,
+        )
+        ttStoreWatch(self.motor.at("power"), name="power")
+        self.to_state("READY")
+
+    def ttsc__exercise_filters_and_processor(self):
+        self.store["io/button"] = "PRESS"
+        self.store["io/button"] = "PRESS"
+
+        for v in (10.0, 10.4, 10.9, 11.2):
+            self.store["io/adc"] = v
+
+        for p in (4.5, 5.2, 5.5, 4.7, 4.4, 5.1):
+            self.store["boiler/pressure"] = p
+
+        for t in (70.0, 82.0, 85.0, 75.0, 90.0):
+            self.store["safety/temp"] = t
+
+        self.store["drive/motor#0/current"] = 2.5
+
+    def ttsc__fire_collectors(self):
+        # Throttle burst: 1 fires immediately; 2..5 buffered until t+1.0s
+        for s in (1, 2, 3, 4, 5):
+            self.store["fast/sensor"] = s
+
+        # Scope burst: 8 writes into maxlen=5 -> 3 dropped, avg of last 5
+        for x in (10, 20, 30, 40, 50, 60, 70, 80):
+            self.store["fast/scope"] = x
+
+        # Lossless batch of 3 identical strings + 1 leftover for read(drain=True)
+        self.store["logs/stream"] = "LINE"
+        self.store["logs/stream"] = "LINE"
+        self.store["logs/stream"] = "LINE"
+        self.store["logs/stream"] = "TAIL"
+
+    def ttse__on_btn(self, parcel: ttStoreParcel):
+        self.pulse_count += 1
+
+    def ttse__on_adc(self, parcel: ttStoreParcel):
+        self.adc_vals.append(parcel.val)
+
+    def ttse__on_alarm(self, parcel: ttStoreParcel):
+        self.alarm_vals.append(parcel.val)
+
+    def ttse__on_high_temp(self, parcel: ttStoreParcel):
+        self.filter_vals.append(parcel.val)
+
+    def ttse__on_power(self, parcel: ttStoreParcel):
+        self.power_val = parcel.val
+        self.log(f"Power computed: {parcel.val}W", markers=["POWER_READY"])
+
+    def ttse__on_throttled(self, parcel: ttStoreParcel):
+        self.throttle_events.append(parcel)
+        self.log(
+            f"Throttle val={parcel.val} count={parcel.count}",
+            markers=["THROTTLE_EV"],
+            probes={"val": parcel.val, "count": parcel.count},
+        )
+
+    def ttse__on_scope(self, parcel: ttStoreParcel):
+        self.periodic_events.append(parcel)
+        self.log(
+            f"Scope val={parcel.val} dropped={parcel.dropped}",
+            markers=["SCOPE_EV"],
+        )
+
+    def ttse__on_log_batch(self, parcel: ttStoreParcel):
+        self.batch_events.append(parcel)
+        self.log(f"Batch count={parcel.count}", markers=["BATCH_EV"])
+
+    def ttse__on_hb_stale(self, parcel: ttStoreParcel):
+        self.stale_count += 1
+        self.log("Heartbeat stale!", markers=["STALE_EV"])
+
+
+class StoreCollectorFormula(ttFormula):
+    def __init__(self, use_bg_processor=False):
+        self.use_bg_processor = use_bg_processor
+        super().__init__()
+
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.bg_cat = None
+        if self.use_bg_processor:
+            self.bg_cat = ttCatalyst(
+                name="BgProcCatalyst", shutdown_mode=ttShutdownMode.SUSTAINED
+            )
+        self.client = CollectorAndProcessorClient(
+            name="FilterClient", proc_catalyst=self.bg_cat
+        )
+
+
+def test_store_filters_collectors_and_virtual_time_modes():
+    app = StoreCollectorFormula(use_bg_processor=False)
+
+    scenario = (
+        app.distiller.create_scenario("Filters, Collectors & Virtual Time")
+        .add_step("Client Ready")
+            .expect(tonic="FilterClient", on_state="READY")
+            .on_match(
+                trigger_sparkle=("FilterClient", "ttsc__exercise_filters_and_processor", ()),
+            )
+            .end_step()
+        .add_step("Verify Filters & Processor")
+            .expect(
+                tonic="FilterClient",
+                on_log_marker="POWER_READY",
+                check=("motor[power]", ("==", 60.0)),
+            )
+            .on_match(
+                dassert=[
+                    ("pulse_count", 2),
+                    ("adc_vals", [10.0, 11.2]),
+                    ("alarm_vals", [5.2, 5.1]),
+                    ("filter_vals", [82.0, 90.0]),
+                    ("power_val", 60.0),
+                    ("@Store[drive/motor#0/power]", 60.0),
+                ],
+                trigger_sparkle=("FilterClient", "ttsc__fire_collectors", ()),
+            )
+            .end_step()
+        .add_step("Leading Throttle + Lossless Batch -> Jump 1.1s")
+            .expect(tonic="FilterClient", on_log_marker="THROTTLE_EV", on_probe={"val": 1})
+            .and_expect(tonic="FilterClient", on_log_marker="BATCH_EV")
+            .on_match(
+                dassert=[
+                    ("throttle_events[-1].val", 1),
+                    (lambda ctx: ctx.tonic.batch_events[0].samples == ("LINE", "LINE", "LINE"), "Batch mismatch"),
+                ],
+                fast_forward_sec=1.1,
+            )
+            .end_step()
+        .add_step("Trailing Throttle + Periodic Scope -> Jump 1.0s for Stale")
+            .expect(tonic="FilterClient", on_log_marker="THROTTLE_EV", on_probe={"val": 5, "count": 4})
+            .and_expect(tonic="FilterClient", on_log_marker="SCOPE_EV")
+            .on_match(
+                dassert=[
+                    ("throttle_events[-1].val", 5),
+                    ("throttle_events[-1].count", 4),
+                    (lambda ctx: ctx.tonic.throttle_events[-1].history(5) == [1, 2, 3, 4, 5], "History mismatch"),
+                    (lambda ctx: ctx.tonic.periodic_events[-1].dropped == 3, "Expected 3 dropped scope samples"),
+                    (lambda ctx: ctx.tonic.periodic_events[-1].avg() == 60.0, "Expected avg of [40,50,60,70,80] == 60"),
+                ],
+                fast_forward_sec=1.0,
+            )
+            .end_step()
+        .add_step("Verify Stale Watchdog Fired")
+            .expect(tonic="FilterClient", on_log_marker="STALE_EV")
+            .on_match(dassert=("stale_count", 1))
+            .end_step()
+    )
+
+    trace = scenario.execute(timeout_sec=2.0)
+    assert trace.result() is True
+
+    # Verify manual read(drain=True) flushes the leftover 'TAIL' item cleanly
+    tail = app.client.batch_col.read(drain=True)
+    assert tail.samples == ("TAIL",)
+    assert app.client.batch_col.read(drain=True).count == 0
+
+    app.finish_distilling(reset_framework=True)
+
+
+def test_store_processor_on_separate_background_catalyst():
+    app = StoreCollectorFormula(use_bg_processor=True)
+    try:
+        scenario = (
+            app.distiller.create_scenario("Background Catalyst Processor")
+            .add_step("Wait Ready & Trigger")
+            .expect(tonic="FilterClient", on_state="READY")
+            .and_expect(tonic="PowerProc", on_sparkle="ttse__on_start")
+            .on_match(
+                trigger_sparkle=("FilterClient", "ttsc__exercise_filters_and_processor", ()),
+            )
+            .end_step()
+            .add_step("Verify Cross-Catalyst Processor Output")
+            .expect(tonic="FilterClient", on_log_marker="POWER_READY")
+            .on_match(
+                dassert=[
+                    ("power_val", 60.0),
+                    ("@Store[drive/motor#0/power]", 60.0),
+                ],
+            )
+            .end_step()
+        )
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+        assert "PowerProc.ttse__on_proc_input" in trace.get_sparkles(
+            tonic_name="PowerProc", fmt="tonic"
+        )
+    finally:
+        if app.bg_cat is not None:
+            app.bg_cat.stop()
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 3: Drop Ownership Cleanup on Finish & Late-Bound @Store[...] Checks
+# ==============================================================================
+class LifecycleClientTonic(ttTonic):
+    def __init__(self, name):
+        super().__init__(name=name)
+        self.store = ttStore("Store")
+        self.temp_hits = 0
+        self.hum_hits = 0
+
+    def ttse__on_start(self):
+        self.temp_watch = ttStoreWatch(self.store.at("env/temp"), name="temp")
+        self.hum_watch = ttStoreWatch(self.store.at("env/hum"), name="hum")
+        self.to_state("SUBSCRIBED")
+
+    def ttsc__unsub_temp_only(self):
+        self.temp_watch.remove()
+        self.log("Unsubscribed temp", markers=["UNSUB_TEMP"])
+
+    def ttse__on_temp(self, parcel: ttStoreParcel):
+        self.temp_hits += 1
+        self.log(f"{self.name} temp={parcel.val}", markers=["GOT_TEMP"])
+
+    def ttse__on_hum(self, parcel: ttStoreParcel):
+        self.hum_hits += 1
+        self.log(f"{self.name} hum={parcel.val}", markers=["GOT_HUM"])
+
+    def ttse__on_finished(self):
+        self.log(f"{self.name} offline", markers=[f"{self.name}_OFFLINE"])
+
+
+class StoreLifecycleFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.store = ttStore("Store")
+        self.client_a = LifecycleClientTonic(name="ClientA")
+        self.client_b = LifecycleClientTonic(name="ClientB")
+
+
+def test_store_drop_auto_cleanup_and_late_bound_alter_param():
+    app = StoreLifecycleFormula()
+
+    scenario = (
+        app.distiller.create_scenario("Drop Cleanup & Late-Bound @Store")
+        .add_step("Both Clients Subscribed")
+            .expect(tonic="ClientA", on_state="SUBSCRIBED")
+            .and_expect(tonic="ClientB", on_state="SUBSCRIBED")
+            .on_match(trigger_sparkle=("ClientA", "ttsc__unsub_temp_only", ()))
+            .end_step()
+        .add_step("Write via @Store[...] After Remove")
+            .expect(tonic="ClientA", on_log_marker="UNSUB_TEMP")
+            .on_match(
+                alter_param=[
+                    ("@Store[env/temp]", 25.0),
+                    ("@Store[env/hum]", 60.0),
+                ],
+            )
+            .end_step()
+        .add_step("Verify Isolation & Finish ClientB")
+            .expect(tonic="ClientA", on_log_marker="GOT_HUM")
+            .and_expect(tonic="ClientB", on_log_marker="GOT_TEMP")
+            .and_expect(tonic="ClientB", on_log_marker="GOT_HUM")
+            .on_match(
+                dassert=[
+                    ("@ClientA.temp_hits", 0),
+                    ("@ClientA.hum_hits", 1),
+                    ("@ClientB.temp_hits", 1),
+                    ("@ClientB.hum_hits", 1),
+                    ("@Store[env/temp]", 25.0),
+                    ("@Store[env/hum]", 60.0),
+                ],
+                trigger_sparkle=("ClientB", "ttsc__finish", ()),
+            )
+            .end_step()
+        .add_step("Verify ClientB Drops Automatically Detached")
+            .expect(tonic="ClientB", on_log_marker="ClientB_OFFLINE")
+            .on_match(
+                dassert=[
+                    (
+                        lambda ctx: len(ttStore("Store")._exact_watchers.get("env/temp", [])) == 0,
+                        "ClientB temp watch was not detached on finish",
+                    ),
+                    (
+                        lambda ctx: len(ttStore("Store")._exact_watchers.get("env/hum", [])) == 1,
+                        "Only ClientA hum watch should remain",
+                    ),
+                ],
+            )
+            .end_step()
+    )
+
+    trace = scenario.execute(timeout_sec=2.0)
+    assert trace.result() is True
+    app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 4: Cross-Catalyst Safety Guard Still Blocks Non-Thread-Safe Tonics
+# ==============================================================================
+class BgUnsafeWorker(ttTonic):
+    def __init__(self, name="BgUnsafe", catalyst=None):
+        super().__init__(name=name, catalyst=catalyst)
+        self.secret_counter = 42
+
+    def ttse__on_start(self):
+        self.to_state("RUNNING")
+
+
+class MainGuardObserver(ttTonic):
+    def ttse__on_start(self):
+        self.to_state("READY")
+
+
+class CrossCatalystGuardFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.bg_cat = ttCatalyst(
+            name="UnsafeWorkerCat", shutdown_mode=ttShutdownMode.SUSTAINED
+        )
+        self.worker = BgUnsafeWorker(name="BgUnsafe", catalyst=self.bg_cat)
+        self.observer = MainGuardObserver(name="MainObserver")
+
+
+def test_distiller_blocks_cross_catalyst_non_thread_safe_access():
+    app = CrossCatalystGuardFormula()
+    scenario = (
+        app.distiller.create_scenario("Cross-Catalyst Safety Guard")
+        .add_step("Attempt Illegal Cross-Catalyst Inspection")
+            .expect(tonic="MainObserver", on_state="READY")
+            .on_match(dassert=("@BgUnsafe.secret_counter", 42))
+            .end_step()
+    )
+    try:
+        with pytest.raises(RuntimeError, match="Cross-catalyst access"):
+            scenario.execute(timeout_sec=2.0)
+    finally:
+        if hasattr(app, "bg_cat"):
+            app.bg_cat.stop()
+        app.finish_distilling(reset_framework=True)
+```
+
+## `File: testing/_tasktonic/test_09_log_modes_and_packing.py`
+```python
+# test_09_log_modes_and_packing.py
+from TaskTonic import ttFormula, ttTonic
+
+
+class InheritedChildTonic(ttTonic):
+    # No log_mode in _tt_flavor -> inherits 'QUIET' from QuietParentTonic
+    def ttsc__silent_step(self):
+        _ = 2 + 2
+
+    def ttsc__logging_step(self):
+        self.log(
+            "Child logged inside QUIET mode",
+            markers=["QUIET_LOGGED"],
+            probes={"quiet_probe": 777},
+        )
+
+
+class QuietParentTonic(ttTonic):
+    _tt_flavor = {
+        "log_mode": "QUIET",
+    }
+
+    def ttse__on_start(self):
+        self.child = self.mark_crucial(InheritedChildTonic(name="QuietChild"))
+
+
+class ForceStealthParentTonic(ttTonic):
+    _tt_flavor = {
+        "force_stealth": True,
+    }
+
+    def ttse__on_start(self):
+        # Even though InheritedChildTonic has no stealth flavor, it must inherit force_stealth!
+        self.stealth_child = InheritedChildTonic(name="ForcedStealthChild")
+        self.log("This log is suppressed", markers=["NEVER_LOGGED"], probes={"p": 1})
+
+
+class NormalTrackedTonic(ttTonic):
+    def ttse__on_start(self):
+        self.to_state("ready")
+
+
+class LogModesFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+        }
+
+    def creating_starting_tonics(self):
+        self.q_parent = QuietParentTonic(name="QuietParent")
+        self.s_parent = ForceStealthParentTonic(name="StealthParent")
+        self.tracked = NormalTrackedTonic(name="TrackedTonic")
+
+
+def test_log_modes_inheritance_force_stealth_and_ledger_sdump():
+    app = LogModesFormula()
+    distiller = app.distiller
+
+    sc_boot = distiller.create_scenario("Boot Log Mode Tonics")
+    sc_boot.add_step("Tracked Tonic Reaches Ready").expect(
+        tonic="TrackedTonic",
+        on_state="ready",
+    )
+    trace_boot = sc_boot.execute(timeout_sec=2.0)
+    assert trace_boot.result() is True
+
+    # 1. Verify configured log_mode inheritance and promotion in testing mode
+    q_child = app.q_parent.child
+    assert app.q_parent._configured_log_mode == "QUIET"
+    assert q_child._configured_log_mode == "QUIET"
+    assert app.tracked._resolved_log_mode == "FULL"
+
+    # 2. Verify force_stealth inheritance (StealthParent -> ForcedStealthChild)
+    s_child = app.s_parent.stealth_child
+    assert app.s_parent._force_stealth is True
+    assert s_child._force_stealth is True
+    assert app.s_parent._resolved_log_mode == "STEALTH"
+    assert s_child._resolved_log_mode == "STEALTH"
+    assert trace_boot.get_probes("p", tonic_name="StealthParent") == []
+
+    # 3. Verify QUIET packing and probe extraction in scenario
+    sc_quiet = distiller.create_scenario("Quiet Packing Scenario")
+    q_child.ttsc__silent_step()
+    q_child.ttsc__logging_step()
+
+    sc_quiet.add_step("Match Inside Packed Quiet Trace").expect(
+        tonic="QuietChild",
+        on_log_marker="QUIET_LOGGED",
+    )
+    trace_quiet = sc_quiet.execute(timeout_sec=2.0)
+    assert trace_quiet.result() is True
+
+    packed_sparkles = [
+        t.get("sparkle")
+        for t in trace_quiet._traces
+        if t.get("type") == "sparkle_packed" and t.get("source") == "QuietChild"
+    ]
+    assert "ttsc__silent_step" not in packed_sparkles
+    assert "ttsc__logging_step" in packed_sparkles
+    assert trace_quiet.get_probes("quiet_probe", tonic_name="QuietChild")[0][1] == 777
+
+    # 4. Verify Ledger sdump() output contains topology and flags
+    dump_str = app.ledger.sdump()
+    assert "Ledger dump" in dump_str
+    assert "[QuietParent] <QuietParentTonic> ttLC.SPARKLING" in dump_str
+    assert "[QuietChild] <InheritedChildTonic> ttLC.SPARKLING [CRUCIAL]" in dump_str
+    assert "[GlobalDistiller] <ttDistiller> ttLC.SPARKLING [SINGLETON]" in dump_str
+
+    app.finish_distilling(reset_framework=True)
+
+
+if __name__ == "__main__":
+    test_log_modes_inheritance_force_stealth_and_ledger_sdump()
+    print("Test 09 passed successfully!")
+```
+
+## `File: testing/_tasktonic/test_10_catalyst_modes_and_edge_cases.py`
+```python
+# test_10_catalyst_modes_and_edge_cases.py
+from TaskTonic import ttCatalyst, ttFormula, ttShutdownMode, ttTonic
+
+
+class EphemeralWorkerTonic(ttTonic):
+    def ttse__on_start(self):
+        self.log(f"{self.name} started on {self.catalyst.name}", markers=[f"{self.name}_STARTED"])
+
+    def ttsc__complete_and_finish(self):
+        self.finish()
+
+    def ttse__on_finished(self):
+        self.log(f"{self.name} finished", markers=[f"{self.name}_FINISHED"])
+
+
+class IllegalChildCreatorTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="IllegalParent")
+        self.teardown_creation_error = None
+
+    def ttse__on_start(self):
+        self.log("Parent started", markers=["PARENT_STARTED"])
+
+    def ttse__on_finishing(self):
+        try:
+            EphemeralWorkerTonic(name="IllegalChild")
+        except RuntimeError as err:
+            self.teardown_creation_error = str(err)
+        self.log("Finishing hook ran", markers=["FINISHING_HOOK_DONE"])
+
+
+class EdgeCasesFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+        }
+
+    def creating_starting_tonics(self):
+        self.sustained_cat = ttCatalyst(
+            name="SustainedCat",
+            shutdown_mode=ttShutdownMode.SUSTAINED,
+        )
+        self.depleting_cat = ttCatalyst(
+            name="DepletingCat",
+            shutdown_mode=ttShutdownMode.DEPLETING,
+        )
+
+        self.illegal_parent = IllegalChildCreatorTonic()
+        self.w_sustained = EphemeralWorkerTonic(name="SustainedWorker", catalyst=self.sustained_cat)
+        self.w_depleting = EphemeralWorkerTonic(name="DepletingWorker", catalyst=self.depleting_cat)
+
+
+def test_catalyst_shutdown_modes_teardown_guard_and_scenario_timeout():
+    app = EdgeCasesFormula()
+    distiller = app.distiller
+
+    sc_main = distiller.create_scenario("Test Teardown Guard & Worker Catalysts")
+    sc_main.add_step("Wait IllegalParent Started").expect(
+        tonic="IllegalParent",
+        on_log_marker="PARENT_STARTED",
+    ).on_match(
+        trigger_sparkle=("IllegalParent", "ttsc__finish", ()),
+    )
+    sc_main.add_step("Wait IllegalParent Finishing Hook").expect(
+        tonic="IllegalParent",
+        on_log_marker="FINISHING_HOOK_DONE",
+    ).on_match(
+        dassert=("teardown_creation_error", ("contains", "is tearing down")),
+        trigger_sparkle=[
+            ("SustainedWorker", "ttsc__complete_and_finish", ()),
+            ("DepletingWorker", "ttsc__complete_and_finish", ()),
+        ],
+    )
+    sc_main.add_step("Wait DepletingWorker Finished").expect(
+        tonic="DepletingWorker",
+        on_log_marker="DepletingWorker_FINISHED",
+    )
+
+    assert sc_main.execute(timeout_sec=2.0).result() is True
+
+    assert app.depleting_cat._draining is True
+    assert app.sustained_cat._draining is False
+    assert app.sustained_cat._sparkling is True
+
+    sc_timeout = distiller.create_scenario("Intentional Timeout Scenario")
+    sc_timeout.add_step("Step That Never Matches").expect(
+        tonic="NonExistentTonic",
+        on_log_marker="NEVER_HAPPENS",
+    )
+    trace_timeout = sc_timeout.execute(timeout_sec=0.1)
+    assert trace_timeout.result() is False
+    assert trace_timeout.result("Step That Never Matches") is False
+
+    app.finish_distilling(reset_framework=True)
+
+
+if __name__ == "__main__":
+    test_catalyst_shutdown_modes_teardown_guard_and_scenario_timeout()
+    print("Test 10 passed successfully!")
+```
+
+## `File: testing/_tasktonic/test_11_scenario_triggers_probes_and_logic.py`
+```python
+# test_11_scenario_triggers_probes_and_logic.py
+import pytest
+from TaskTonic import ttFormula, ttTonic
+
+
+class RemoteGateway(ttTonic):
+    def ttsc__ping(self, seq):
+        raise RuntimeError("Should be substituted by ttPlacebo!")
+
+
+class SmartNodeTUT(ttTonic):
+    def __init__(self, name="NodeTUT"):
+        super().__init__(name=name)
+        self.pong_history = []
+        self.custom_callback_ran = False
+
+    def ttse__on_start(self):
+        self.gateway = RemoteGateway(name="Gateway")
+        self.to_state("booting")
+
+    def ttse_booting__on_enter(self):
+        self.gateway.ttsc__ping(1)
+
+    def ttse__on_pong(self, seq):
+        self.pong_history.append(seq)
+        self.log(
+            f"Pong #{seq} received",
+            markers=[f"PONG_{seq}"],
+            probes={"pongs": len(self.pong_history)},
+        )
+        if len(self.pong_history) < 3:
+            self.gateway.ttsc__ping(seq + 1)
+        else:
+            self.to_state("synchronized")
+
+    def ttse_synchronized__on_enter(self):
+        self.log("Node is synchronized", markers=["SYNC_OK"])
+
+
+class AdvancedScenarioFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+        }
+
+    def creating_starting_tonics(self):
+        self.distiller.substitute(RemoteGateway, name="MockGateway")
+        self.node = SmartNodeTUT(name="NodeTUT")
+
+
+def test_triggers_dnf_and_or_probes_check_dassert_and_markdown_doc():
+    app = AdvancedScenarioFormula()
+    distiller = app.distiller
+
+    scenario = distiller.create_scenario("Advanced Scenario Features")
+
+    def _auto_pong_responder(placebo_tonic, dlog):
+        _, args, _ = placebo_tonic.recorded_calls[-1]
+        seq_num = args[0]
+        dlog(f"Trigger replying pong for seq={seq_num}")
+        placebo_tonic.reply_to_base("ttse__on_pong", seq_num)
+
+    scenario.add_trigger("Auto Gateway Pong", max_triggers=3).expect(
+        tonic="MockGateway",
+        on_sparkle="ttsc__ping",
+    ).on_match(
+        call_func=_auto_pong_responder,
+    )
+
+    def _on_sync_achieved(tonic, dlog):
+        dlog(f"call_func executed on {tonic.name}!")
+        tonic.custom_callback_ran = True
+
+    # Test DNF with tuple 'check' filter and tuple 'dassert' verification!
+    scenario.add_step("Verify DNF (A & B) | (C & D)").expect(
+        tonic="NodeTUT",
+        on_state="impossible_state",
+    ).and_expect(
+        tonic="NodeTUT",
+        on_log_marker="NEVER_HAPPENS",
+    ).or_expect(
+        tonic="NodeTUT",
+        on_probe={"pongs": lambda count: count >= 3},
+    ).and_expect(
+        tonic="NodeTUT",
+        check=("pong_history", [1, 2, 3]),
+    ).on_match(
+        dassert=[
+            ("pong_history", [1, 2, 3]),
+            ("pong_history", ("contains", 2)),
+        ],
+        alter_param=("ledger.formula[cluster/node_1/status]", "online"),
+        call_func=_on_sync_achieved,
+    )
+
+    scenario.add_step("Verify Synchronized & Store Online").expect(
+        tonic="NodeTUT",
+        on_state="synchronized",
+        check=("ledger.formula[cluster/node_1/status]", "online"),
+    ).on_match(
+        dassert=("custom_callback_ran", True),
+    )
+
+    trace = scenario.execute(timeout_sec=2.0)
+    assert trace.result() is True
+
+    assert trace.get_trigger_count("Auto Gateway Pong") == 3
+    assert app.node.pong_history == [1, 2, 3]
+    assert app.node.custom_callback_ran is True
+    assert app.ledger.formula.get("cluster/node_1/status") == "online"
+
+    assert trace.get_state_values("NodeTUT") == ["booting", "synchronized"]
+    assert trace.has_sequence([
+        "state:booting",
+        "sparkle:ttsc__ping",
+        "marker:PONG_1",
+        "probe:pongs=2",
+        "marker:PONG_3",
+        "state:synchronized",
+    ]) is True
+
+    md_report = (
+        trace.create_doc("NodeTUT Synchronization Storyboard")
+        .add_text("Automated verification report generated by `ttDistillerTrace`.")
+        .add_step_summary_table()
+        .add_probe_table("pongs", tonic_name="NodeTUT")
+        .add_sequence_diagram(tonics=["NodeTUT", "MockGateway"])
+        .add_state_diagram("NodeTUT")
+        .add_screen_log(title="Complete Execution Screen Log")
+        .render()
+    )
+    assert "sequenceDiagram" in md_report
+    assert "stateDiagram-v2" in md_report
+    assert "FL [" in md_report
+
+    # Verify failing dassert raises AssertionError in pytest
+    sc_fail = distiller.create_scenario("Failing dassert check")
+    app.node.log("Trigger log for dassert failure", markers=["TEST_FAIL"])
+    sc_fail.add_step("Intentional Fail").expect(
+        tonic="NodeTUT",
+        on_log_marker="TEST_FAIL",
+    ).on_match(
+        dassert=("pong_history", ("==", [9, 9, 9]), "History mismatch intentional fail"),
+    )
+
+    with pytest.raises(AssertionError, match="History mismatch intentional fail"):
+        sc_fail.execute(timeout_sec=1.0)
+
+    app.finish_distilling(reset_framework=True)
+
+
+if __name__ == "__main__":
+    test_triggers_dnf_and_or_probes_check_dassert_and_markdown_doc()
+    print("Test 11 passed successfully!")
+```
+
+## `File: testing/_tasktonic/test_12_concurrency_core.py`
+```python
+# testing/tasktonic/test_12_concurrency_core.py
+import threading
+from TaskTonic import ttCatalyst, ttFormula, ttShutdownMode, ttTime, ttTonic
+from TaskTonic.ttContext import ttContext
+
+
+def test_tttime_freeze_unfreeze_monotonicity_under_concurrency():
+    """
+    Verifies that ttTime.now() never jumps forward and backward when another thread
+    repeatedly freezes and unfreezes virtual time.
+    """
+    ttTime.initialize(real_time=False)
+    stop_event = threading.Event()
+    violations = []
+
+    def reader():
+        prev = ttTime.now()
+        while not stop_event.is_set():
+            curr = ttTime.now()
+            if curr + 1e-6 < prev:
+                violations.append((prev, curr))
+                break
+            prev = curr
+
+    readers = [threading.Thread(target=reader) for _ in range(4)]
+    for t in readers:
+        t.start()
+
+    try:
+        for _ in range(300):
+            ttTime.freeze()
+            ttTime.unfreeze()
+    finally:
+        stop_event.set()
+        for t in readers:
+            t.join(timeout=2.0)
+        ttTime.reset()
+
+    assert violations == [], f"Non-monotonic virtual time detected: {violations}"
+
+
+def test_ttcontext_caller_override_is_thread_isolated():
+    """
+    Verifies that overriding caller_override on one thread does not leak to other threads.
+    """
+    ctx = ttContext()
+    barrier = threading.Barrier(2)
+    observed = {}
+
+    def thread_a():
+        with ctx.override_caller("Tester"):
+            barrier.wait()
+            observed["a_inside"] = ctx.caller_override
+            barrier.wait()
+        observed["a_after"] = ctx.caller_override
+
+    def thread_b():
+        barrier.wait()
+        observed["b_during_a"] = ctx.caller_override
+        with ctx.override_caller("PlaceboB"):
+            observed["b_inside"] = ctx.caller_override
+        observed["b_after"] = ctx.caller_override
+        barrier.wait()
+
+    ta = threading.Thread(target=thread_a)
+    tb = threading.Thread(target=thread_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=2.0)
+    tb.join(timeout=2.0)
+
+    assert observed["a_inside"] == "Tester"
+    assert observed["a_after"] is None
+    assert observed["b_during_a"] is None
+    assert observed["b_inside"] == "PlaceboB"
+    assert observed["b_after"] is None
+
+
+class ParallelBurstWorker(ttTonic):
+    def __init__(self, name, catalyst, barrier, iterations=15):
+        super().__init__(name=name, catalyst=catalyst)
+        self.barrier = barrier
+        self.iterations = iterations
+        self.completed = 0
+
+    def ttse__on_start(self):
+        self.to_state("running")
+
+    def ttse_running__on_enter(self):
+        self.ttsc__run_burst()
+
+    def ttsc_running__run_burst(self):
+        # Synchronize all 4 background Catalysts to maximize contention on on_sparkle_end
+        self.barrier.wait(timeout=2.0)
+        for idx in range(self.iterations):
+            self.completed = idx + 1
+            self.log(
+                f"{self.name} step {self.completed}",
+                markers=[f"{self.name}_STEP_{self.completed}"],
+                probes={"step": self.completed},
+            )
+        self.log(f"{self.name} done", markers=[f"{self.name}_DONE"])
+
+
+class MultiCatalystDistillerFormula(ttFormula):
+    def __init__(self, worker_count=4, iterations=15):
+        self.worker_count = worker_count
+        self.iterations = iterations
+        super().__init__()
+
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        barrier = threading.Barrier(self.worker_count)
+        self.bg_cats = []
+        self.workers = []
+        for idx in range(self.worker_count):
+            cat = ttCatalyst(
+                name=f"BurstCat_{idx}",
+                shutdown_mode=ttShutdownMode.SUSTAINED,
+            )
+            worker = ParallelBurstWorker(
+                name=f"Worker_{idx}",
+                catalyst=cat,
+                barrier=barrier,
+                iterations=self.iterations,
+            )
+            self.bg_cats.append(cat)
+            self.workers.append(worker)
+
+
+def test_distiller_scenario_never_misses_concurrent_background_catalyst_traces():
+    """
+    Runs 4 background Catalysts hitting ttDistiller.on_sparkle_end simultaneously.
+    With the old global _evaluating_scenario flag, traces could be skipped and hang
+    until timeout; with threading.local(), all 4 workers must deterministically match.
+    """
+    for _ in range(5):
+        app = MultiCatalystDistillerFormula(worker_count=4, iterations=15)
+        try:
+            step = app.distiller.create_scenario("4-Catalyst Concurrent Evaluation").add_step(
+                "All 4 Workers Done"
+            )
+            step.expect(tonic="Worker_0", on_log_marker="Worker_0_DONE")
+            step.and_expect(tonic="Worker_1", on_log_marker="Worker_1_DONE")
+            step.and_expect(tonic="Worker_2", on_log_marker="Worker_2_DONE")
+            step.and_expect(tonic="Worker_3", on_log_marker="Worker_3_DONE")
+            scenario = step.end_step()
+
+            trace = scenario.execute(timeout_sec=3.0)
+            assert trace.result() is True
+
+            # Verify app start trace sits stably at index 0 and was never inserted mid-run
+            first_trace = app.distiller.get_test_trace(0)
+            assert first_trace is not None
+            assert first_trace.get("entity") == "app"
+            assert first_trace.get("action") == "start"
+        finally:
+            for cat in getattr(app, "bg_cats", []):
+                cat.stop()
+            app.finish_distilling(reset_framework=True)
+
+import time
+
+
+class _ManualEventDrop:
+    """Minimal ttDrop double for testing Catalyst Clear-Check-Wait wake-up timing."""
+
+    def __init__(self, trigger_at, fired_event):
+        self.trigger_at = trigger_at
+        self.fired_event = fired_event
+
+    def process(self, reference_time):
+        self.trigger_at = -1
+        self.fired_event.set()
+        return 0.0
+
+    def __lt__(self, other):
+        return self.trigger_at < other.trigger_at
+
+
+def test_catalyst_clear_check_wait_no_lost_wakeup():
+    """
+    Adds short-deadline Drops from another thread while a background Catalyst is
+    entering its idle Clear-Check-Wait sleep. Without re-reading next_trigger after
+    _wake_event.clear(), a missed wake-up would stall for 60 seconds.
+    """
+    ttTime.initialize(real_time=True)
+    cat = ttCatalyst(name="WakeTestCat", shutdown_mode=ttShutdownMode.SUSTAINED)
+    cat.start()
+    try:
+        for _ in range(25):
+            fired = threading.Event()
+            drop = _ManualEventDrop(trigger_at=ttTime.now() + 0.01, fired_event=fired)
+            cat.add_drop(drop)
+            assert fired.wait(timeout=0.5), "Lost wake-up detected on ttCatalyst!"
+    finally:
+        cat.stop()
+
+
+def test_concurrent_catalyst_creation_and_start_is_single_instance():
+    """
+    8 threads concurrently request and start the same named Catalyst via a Barrier.
+    Verifies only 1 Catalyst instance and 1 OS worker thread are created.
+    """
+    barrier = threading.Barrier(8)
+    instances = []
+    lock = threading.Lock()
+
+    def worker():
+        barrier.wait(timeout=2.0)
+        cat = ttCatalyst(name="SlamCat", shutdown_mode=ttShutdownMode.SUSTAINED)
+        cat.start()
+        with lock:
+            instances.append(cat)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+
+    try:
+        assert len(instances) == 8
+        assert len({id(c) for c in instances}) == 1
+        cat = instances[0]
+        assert cat.thread is not None and cat.thread.is_alive()
+        matching_threads = [t for t in threading.enumerate() if t.name == "SlamCat" and t.is_alive()]
+        assert len(matching_threads) == 1
+    finally:
+        if instances:
+            instances[0].stop()
+
+
+class EphemeralBgTonic(ttTonic):
+    _tt_flavor = {
+        "catalyst": {
+            "name": "EphemeralBgCat",
+            "shutdown_mode": ttShutdownMode.DEPLETING,
         },
-    })
+    }
 
-    distiller.md_add_mermaid_flow(trace)
-    distiller.md_add_ledger()
+    def ttse__on_start(self):
+        assert self.catalyst.is_current_thread() is True
+        if self._tt_parent is not None:
+            self._tt_parent.ttse__on_ephemeral_done(self.name)
+        self.finish()
 
-    print(distiller.md_get_output())
 
-    if not child_tonic.is_finished:
-        pytest.fail("Child infusion was not finished when the parent finished.")
+class ResurrectionCoordinator(ttTonic):
+    def __init__(self, target_runs=30):
+        super().__init__(name="ResurrectionCoord")
+        self.target_runs = target_runs
+        self.completed = 0
 
+    def ttse__on_start(self):
+        self._spawn_next()
+
+    def _spawn_next(self):
+        EphemeralBgTonic(name=f"Eph_{self.completed}")
+
+    def ttse__on_ephemeral_done(self, worker_name):
+        self.completed += 1
+        if self.completed < self.target_runs:
+            # Spawn immediately while EphemeralBgCat is actively depleting its last Tonic
+            self._spawn_next()
+        else:
+            self.log("All resurrection rounds passed", markers=["RESURRECTION_OK"])
+
+
+class ResurrectionFormula(ttFormula):
+    def __init__(self, target_runs=30):
+        self.target_runs = target_runs
+        super().__init__()
+
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.coord = ResurrectionCoordinator(target_runs=self.target_runs)
+
+
+def test_depleting_catalyst_resurrection_never_strands_tonic():
+    """
+    Repeatedly finishes the last Tonic on a DEPLETING background Catalyst while
+    immediately creating a new Tonic on that same Catalyst name.
+    Verifies no Tonic is ever stranded on a dead Catalyst thread.
+    """
+    app = ResurrectionFormula(target_runs=30)
+    try:
+        scenario = (
+            app.distiller.create_scenario("DEPLETING Catalyst Resurrection")
+            .add_step("All 30 Ephemeral Tonics Completed")
+                .expect(tonic="ResurrectionCoord", on_log_marker="RESURRECTION_OK")
+                .on_match(dassert=("completed", 30))
+                .end_step()
+        )
+        trace = scenario.execute(timeout_sec=4.0)
+        assert trace.result() is True
+
+        # Allow the final EphemeralBgCat thread a brief moment to complete depletion
+        deadline = time.time() + 1.0
+        while app.ledger.get_catalyst("EphemeralBgCat") is not None and time.time() < deadline:
+            time.sleep(0.01)
+
+        assert app.ledger.get_catalyst("EphemeralBgCat") is None
+    finally:
+        app.finish_distilling(reset_framework=True)
+```
+
+## `File: testing/_tasktonic/test_13_concurrency_store.py`
+```python
+# testing/tasktonic/test_13_concurrency_store.py
+import threading
+import time
+
+from TaskTonic import (
+    ttCatalyst,
+    ttFormula,
+    ttParcel,
+    ttShutdownMode,
+    ttStore,
+    ttStoreCollector,
+    ttStoreParcel,
+    ttStoreWatch,
+    ttTimerParcel,
+    ttTimerSingleShot,
+    ttTonic,
+)
+from TaskTonic.ttTonicSparkleMixin import _safe_copy
+
+
+def test_named_store_singleton_and_reset():
+    s1 = ttStore("shared_cfg")
+    s2 = ttStore("shared_cfg")
+    s_anon_1 = ttStore()
+    s_anon_2 = ttStore()
+
+    assert s1 is s2
+    assert s_anon_1 is not s_anon_2
+    assert s_anon_1 is not s1
+
+    s1["a/b"] = 123
+    assert s2["a/b"] == 123
+
+    ttStore.reset_all()
+    assert ttStore.get_instance("shared_cfg") is None
+    assert ttStore("shared_cfg")["a/b"] is None
+
+
+def test_atomic_store_pop_single_winner_under_contention():
+    """
+    8 threads concurrently call node.pop('ticket') on the same key.
+    Exactly one thread must receive the value; all others must receive None.
+    """
+    store = ttStore()
+    for round_idx in range(30):
+        store["pool/ticket"] = f"TOKEN_{round_idx}"
+        barrier = threading.Barrier(8)
+        winners = []
+        lock = threading.Lock()
+
+        def worker():
+            barrier.wait(timeout=2.0)
+            val = store.at("pool").pop("ticket", default=None)
+            if val is not None:
+                with lock:
+                    winners.append(val)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=2.0)
+
+        assert winners == [f"TOKEN_{round_idx}"]
+
+
+def test_exact_watcher_receives_delete_notification():
+    """Verifies that removing a node notifies an exact ttStoreWatch with val=None."""
+    class DeleteWatchTonic(ttTonic):
+        def __init__(self):
+            super().__init__(name="DelWatcher")
+            self.store = ttStore("del_test")
+            self.seen = []
+
+        def ttse__on_start(self):
+            self.store["item/flag"] = "ACTIVE"
+            ttStoreWatch(self.store.at("item/flag"), name="flag")
+            self.store.at("item/flag").remove()
+
+        def ttse__on_store_flag(self, parcel: ttStoreParcel):
+            self.seen.append((parcel.val, parcel.prev))
+            if parcel.val is None:
+                self.log("Delete notified", markers=["DEL_SEEN"])
+
+    class DeleteFormula(ttFormula):
+        def creating_formula(self):
+            return {
+                "tasktonic/distiller": "testing",
+                "tasktonic/distiller/real_time": False,
+                "tasktonic/distiller/output": "none",
+            }
+
+        def creating_starting_tonics(self):
+            self.w = DeleteWatchTonic()
+
+    app = DeleteFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Exact Delete Notify")
+            .add_step("Wait Delete Notification")
+                .expect(tonic="DelWatcher", on_log_marker="DEL_SEEN")
+                .on_match(dassert=("seen", [(None, "ACTIVE")]))
+                .end_step()
+        )
+        assert scenario.execute(timeout_sec=2.0).result() is True
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+def test_parcel_safe_copy_isolates_mutable_payloads_and_falsy_timer():
+    """
+    Verifies:
+    1. Custom ttParcel subclasses are safe-by-default across Catalyst boundaries.
+    2. ttStoreParcel and ttTimerParcel isolate mutable dicts/lists while keeping
+       primitives and read-only memoryviews zero-copy.
+    3. ttTimerSingleShot delivers falsy payload (0 / False / '') via ttTimerParcel.
+    """
+    class CustomParcel(ttParcel):
+        __slots__ = ("data", "label")
+
+        def __init__(self, data, label):
+            self.data = data
+            self.label = label
+
+    p_custom = CustomParcel(data={"nums": [1, 2]}, label="x")
+    p_copy = _safe_copy(p_custom)
+    assert p_copy is not p_custom
+    p_copy.data["nums"].append(99)
+    assert p_custom.data["nums"] == [1, 2]
+
+    # Primitive ttStoreParcel is zero-copy; dict ttStoreParcel is isolated
+    s = ttStore()
+    sp_prim = ttStoreParcel(s, "a", 42, prev=10)
+    assert _safe_copy(sp_prim) is sp_prim
+
+    sp_dict = ttStoreParcel(s, "m", {"rpm": 100}, samples=({"rpm": 100},))
+    sp_dict_copy = _safe_copy(sp_dict)
+    assert sp_dict_copy is not sp_dict
+    sp_dict_copy.val["rpm"] = 999
+    assert sp_dict.val["rpm"] == 100
+
+    # Read-only memoryview stays zero-copy
+    ro_view = memoryview(b"abcdef")
+    assert _safe_copy(ro_view) is ro_view
+
+    # Falsy timer payload (0) is delivered intact in ttTimerParcel
+    class FalsyTimerTonic(ttTonic):
+        def __init__(self):
+            super().__init__(name="FalsyTmr")
+            self.received_parcel = None
+
+        def ttse__on_start(self):
+            ttTimerSingleShot(seconds=0.5, name="zero_payload", payload=0)
+            self.log("Armed", markers=["ARMED"])
+
+        def ttse__on_tmr_zero_payload(self, parcel: ttTimerParcel):
+            self.received_parcel = parcel
+            self.log("Fired", markers=["FIRED"])
+
+    class FalsyTimerFormula(ttFormula):
+        def creating_formula(self):
+            return {
+                "tasktonic/distiller": "testing",
+                "tasktonic/distiller/real_time": False,
+                "tasktonic/distiller/output": "none",
+            }
+
+        def creating_starting_tonics(self):
+            self.t = FalsyTimerTonic()
+
+    app = FalsyTimerFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Falsy Timer Parcel")
+            .add_step("Armed")
+                .expect(tonic="FalsyTmr", on_log_marker="ARMED")
+                .on_match(fast_forward_sec=0.6)
+                .end_step()
+            .add_step("Fired")
+                .expect(tonic="FalsyTmr", on_log_marker="FIRED")
+                .end_step()
+        )
+        assert scenario.execute(timeout_sec=2.0).result() is True
+        assert isinstance(app.t.received_parcel, ttTimerParcel)
+        assert app.t.received_parcel.payload == 0
+        assert app.t.received_parcel.val == 0
+        assert app.t.received_parcel.name == "zero_payload"
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+def test_store_pick_and_collector_deadlock_fuzzer():
+    """
+    8-thread AB-BA deadlock fuzzer:
+    - 4 writer threads continuously mutate picked paths in ttStore("fuzz").
+    - 4 background Catalysts continuously attach/detach PickSelection watches
+      and throttled collectors and finish Tonics.
+    Must complete cleanly well within the timeout with zero deadlocks or errors.
+    """
+    errors = []
+    stop_writers = threading.Event()
+
+    class FuzzSubscriber(ttTonic):
+        def __init__(self, name, catalyst, rounds=15):
+            super().__init__(name=name, catalyst=catalyst)
+            self.store = ttStore("fuzz")
+            self.rounds = rounds
+            self.current_round = 0
+            self.watch = None
+            self.col = None
+
+        def ttse__on_start(self):
+            self._cycle()
+
+        def _cycle(self):
+            if self.watch is not None:
+                self.watch.remove()
+            if self.col is not None:
+                self.col.remove()
+
+            if self.current_round >= self.rounds:
+                self.log(f"{self.name} done", markers=[f"{self.name}_DONE"])
+                self.finish()
+                return
+
+            self.current_round += 1
+            lights = self.store.at("lights")
+            self.watch = ttStoreWatch(
+                lights.pick("api/on", "api/bri", prefix="lamp"),
+                name="pick_ev",
+                pulse=True,
+            )
+            self.col = ttStoreCollector(
+                lights.pick("api/bri", prefix="lamp"),
+                name="col_ev",
+                pulse=True,
+                mode="throttle",
+                interval=0.005,
+                maxlen=16,
+            )
+            self.tts__next_cycle()
+
+        def tts__next_cycle(self):
+            self._cycle()
+
+        def ttse__on_store_pick_ev(self, parcel: ttStoreParcel):
+            _ = parcel.val
+
+        def ttse__on_store_col_ev(self, parcel: ttStoreParcel):
+            _ = parcel.avg()
+
+    class FuzzerFormula(ttFormula):
+        def creating_formula(self):
+            return {
+                "tasktonic/distiller": "testing",
+                "tasktonic/distiller/real_time": True,
+                "tasktonic/distiller/output": "none",
+            }
+
+        def creating_starting_tonics(self):
+            s = ttStore("fuzz")
+            lights = s.at("lights")
+            for idx in range(3):
+                lamp = lights.append("lamp")
+                lamp.set({"api/on": True, "api/bri": idx * 10})
+
+            self.bg_cats = []
+            for idx in range(4):
+                cat = ttCatalyst(
+                    name=f"FuzzCat_{idx}", shutdown_mode=ttShutdownMode.SUSTAINED
+                )
+                self.bg_cats.append(cat)
+                FuzzSubscriber(name=f"FuzzSub_{idx}", catalyst=cat, rounds=15)
+
+    app = FuzzerFormula()
+
+    def writer_loop(writer_id: int):
+        store = ttStore("fuzz")
+        i = 0
+        try:
+            while not stop_writers.is_set():
+                i += 1
+                store[f"lights/lamp#{i % 3}/api/bri"] = (writer_id * 1000) + i
+                store[f"lights/lamp#{i % 3}/api/on"] = (i % 2 == 0)
+        except Exception as exc:
+            errors.append(exc)
+
+    writers = [threading.Thread(target=writer_loop, args=(w,)) for w in range(4)]
+    for t in writers:
+        t.start()
+
+    try:
+        step = app.distiller.create_scenario("8-Thread Store Deadlock Fuzzer").add_step(
+            "All 4 Fuzz Subscribers Completed"
+        )
+        step.expect(tonic="FuzzSub_0", on_log_marker="FuzzSub_0_DONE")
+        step.and_expect(tonic="FuzzSub_1", on_log_marker="FuzzSub_1_DONE")
+        step.and_expect(tonic="FuzzSub_2", on_log_marker="FuzzSub_2_DONE")
+        step.and_expect(tonic="FuzzSub_3", on_log_marker="FuzzSub_3_DONE")
+
+        trace = step.end_step().execute(timeout_sec=5.0)
+        assert trace.result() is True, "Deadlock or stall detected in Store Fuzzer!"
+        assert errors == []
+    finally:
+        stop_writers.set()
+        for t in writers:
+            t.join(timeout=2.0)
+        for cat in getattr(app, "bg_cats", []):
+            cat.stop()
+        app.finish_distilling(reset_framework=True)
+```
+
+## `File: testing/_tasktonic/test_14_concurrency_lifecycle.py`
+```python
+# testing/_tasktonic/test_14_concurrency_lifecycle.py
+import threading
+import time
+import pytest
+
+from TaskTonic import (
+    ttCatalyst,
+    ttFormula,
+    ttInfusionParcel,
+    ttServiceParcel,
+    ttShutdownMode,
+    ttTonic,
+)
+
+
+# ==============================================================================
+# TEST 1: Service Parcel Args/Kwargs, Cross-Catalyst Copy & Orphan Ping-Pong
+# ==============================================================================
+class SerialBusService(ttTonic):
+    _tt_flavor = {
+        "name": "SerialBusService",
+        "scope": "SERVICE",
+        "catalyst": {
+            "name": "ServiceBgCat",
+            "shutdown_mode": ttShutdownMode.SUSTAINED,
+        },
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.active_ports = {}
+        self.history = []
+        self.count_mismatches = 0
+
+    def ttse__on_service_base_added(self, parcel: ttServiceParcel):
+        port = parcel.get("port")
+        cfg = parcel.get("cfg")
+        if isinstance(cfg, dict):
+            # Mutate local copy to verify caller's dict on another Catalyst is isolated
+            cfg["opened_by_service"] = True
+        self.active_ports[parcel.client.id] = port
+        if parcel.client_count != len(self.active_ports):
+            self.count_mismatches += 1
+        self.history.append(("add", parcel.client.name, port, parcel.client_count, parcel.is_first))
+        self.log(
+            f"Service added {parcel.client.name} ({port})",
+            markers=[f"SRV_ADD_{parcel.client.name}"],
+        )
+
+    def ttse__on_remove_service_base(self, parcel: ttServiceParcel):
+        self.active_ports.pop(parcel.client.id, None)
+        if parcel.client_count != len(self.active_ports):
+            self.count_mismatches += 1
+        self.history.append(("rem", parcel.client.name, None, parcel.client_count, parcel.is_last))
+        self.log(
+            f"Service removed {parcel.client.name}",
+            markers=[f"SRV_REM_{parcel.client.name}"],
+        )
+
+    def ttse__on_finished(self):
+        self.log("SerialBusService terminated", markers=["SRV_FINISHED"])
+
+
+class SerialClient(ttTonic):
+    def __init__(self, name, port, cfg_dict, catalyst=None):
+        super().__init__(name=name, catalyst=catalyst)
+        self.port = port
+        self.cfg_dict = cfg_dict
+        self.service = None
+
+    def ttse__on_start(self):
+        self.service = SerialBusService(port=self.port, cfg=self.cfg_dict)
+        self.log(f"{self.name} online", markers=[f"{self.name}_ONLINE"])
+
+
+class ServiceParcelFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": True,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.cfg_a = {"baud": 115200}
+        self.cfg_b = {"baud": 9600}
+        self.cat_a = ttCatalyst(name="ClientCatA", shutdown_mode=ttShutdownMode.SUSTAINED)
+        self.cat_b = ttCatalyst(name="ClientCatB", shutdown_mode=ttShutdownMode.SUSTAINED)
+        self.client_a = SerialClient(name="ClientA", port="COM1", cfg_dict=self.cfg_a, catalyst=self.cat_a)
+        self.client_b = SerialClient(name="ClientB", port="COM2", cfg_dict=self.cfg_b, catalyst=self.cat_b)
+
+
+def test_service_parcel_cross_catalyst_accounting_and_safe_copy():
+    app = ServiceParcelFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Cross-Catalyst ttServiceParcel")
+            .add_step("Both Clients Connected")
+                .expect(tonic="SerialBusService", on_log_marker="SRV_ADD_ClientA")
+                .and_expect(tonic="SerialBusService", on_log_marker="SRV_ADD_ClientB")
+                .on_match(
+                    trigger_sparkle=[
+                        ("ClientA", "ttsc__finish", ()),
+                        ("ClientB", "ttsc__finish", ()),
+                    ]
+                )
+                .end_step()
+            .add_step("Service Auto-Closes After Last Client")
+                .expect(tonic="SerialBusService", on_log_marker="SRV_FINISHED")
+                .end_step()
+        )
+        trace = scenario.execute(timeout_sec=3.0)
+        assert trace.result() is True
+
+        srv = app.client_a.service
+        assert srv is app.client_b.service
+        assert srv.count_mismatches == 0
+        # Verify caller dicts were safely copied across Catalysts
+        assert "opened_by_service" not in app.cfg_a
+        assert "opened_by_service" not in app.cfg_b
+
+        adds = [h for h in srv.history if h[0] == "add"]
+        rems = [h for h in srv.history if h[0] == "rem"]
+        assert [a[3] for a in adds] == [1, 2]
+        assert [a[4] for a in adds] == [True, False]
+        assert [r[3] for r in rems] == [1, 0]
+        assert [r[4] for r in rems] == [False, True]
+    finally:
+        for cat_name in ("ClientCatA", "ClientCatB", "ServiceBgCat"):
+            cat = app.ledger.get_catalyst(cat_name)
+            if cat:
+                cat.stop()
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 2: Finishing Service Eviction + Replacement Never Clobbered in Ledger
+# ==============================================================================
+class ReplaceableService(ttTonic):
+    _tt_flavor = {
+        "name": "ReplaceableSvc",
+        "scope": "SERVICE",
+    }
+
+    def __init__(self, tag="v1"):
+        super().__init__()
+        self.tag = tag
+
+    def ttse__on_finishing(self):
+        self.log(f"Finishing {self.tag}", markers=[f"SVC_FINISHING_{self.tag}"])
+
+    def ttse__on_finished(self):
+        self.log(f"Finished {self.tag}", markers=[f"SVC_FINISHED_{self.tag}"])
+
+
+class ReplacementCoord(ttTonic):
+    def __init__(self):
+        super().__init__(name="RepCoord")
+        self.svc_1 = None
+        self.svc_2 = None
+
+    def ttse__on_start(self):
+        self.svc_1 = ReplaceableService(tag="v1")
+        self.svc_1.ttsc__finish()
+
+    def ttsc__spawn_replacement(self):
+        # Called while svc_1 is in FINISHING -> must create a fresh svc_2!
+        self.svc_2 = ReplaceableService(tag="v2")
+        self.log("Replacement spawned", markers=["SVC2_SPAWNED"])
+
+
+class ReplacementFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.coord = ReplacementCoord()
+
+
+def test_finishing_service_creates_fresh_replacement_and_never_clobbers_ledger():
+    app = ReplacementFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Service Replacement During FINISHING")
+            .add_step("Old Service Enters FINISHING -> Request Replacement")
+                .expect(tonic="ReplaceableSvc", on_log_marker="SVC_FINISHING_v1")
+                .on_match(trigger_sparkle=("RepCoord", "ttsc__spawn_replacement", ()))
+                .end_step()
+            .add_step("Old Service Finished & Replacement Spawned")
+                .expect(tonic="ReplaceableSvc", on_log_marker="SVC_FINISHED_v1")
+                .and_expect(tonic="RepCoord", on_log_marker="SVC2_SPAWNED")
+                .end_step()
+        )
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+        assert app.coord.svc_1 is not app.coord.svc_2
+        assert app.coord.svc_2.tag == "v2"
+        # Old svc_1 unregister must NOT have removed svc_2 from Ledger registries!
+        assert app.ledger.get_service("ReplaceableSvc") is app.coord.svc_2
+        assert app.ledger.get_tonic_by_name("ReplaceableSvc") is app.coord.svc_2
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 3: Atomic crucial=True, mark_crucial() Safety Net & ttse__on_infusion_finished
+# ==============================================================================
+class InstantBgChild(ttTonic):
+    _tt_flavor = {
+        "catalyst": {
+            "name": "FastChildCat",
+            "shutdown_mode": ttShutdownMode.SUSTAINED,
+        },
+    }
+
+    def ttse__on_start(self):
+        self.finish()
+
+
+class CrucialKwargParent(ttTonic):
+    def __init__(self):
+        super().__init__(name="CrucialKwargParent")
+
+    def ttse__on_start(self):
+        # Atomic crucial=True at registration time (zero race window!)
+        InstantBgChild(name="AtomicCrucialChild", crucial=True)
+
+    def ttse__on_finished(self):
+        self.log("Parent cascaded via crucial=True", markers=["CRUCIAL_KWARG_OK"])
+
+
+class LateMarkCrucialParent(ttTonic):
+    def __init__(self):
+        super().__init__(name="LateMarkParent")
+
+    def ttse__on_start(self):
+        self.child = InstantBgChild(name="AlreadyDeadChild")
+        self.log("Child launched", markers=["LATE_CHILD_LAUNCHED"])
+
+    def ttsc__mark_after_death(self):
+        # Child is already FINISHED and unregistered; mark_crucial safety net must finish self
+        self.mark_crucial(self.child)
+
+    def ttse__on_finished(self):
+        self.log("Parent caught dead crucial child", markers=["LATE_MARK_OK"])
+
+
+class NonCrucialSupervisor(ttTonic):
+    def __init__(self):
+        super().__init__(name="Supervisor")
+        self.finished_children = []
+
+    def ttse__on_start(self):
+        InstantBgChild(name="TempWorker")
+
+    def ttse__on_infusion_finished(self, parcel: ttInfusionParcel):
+        self.finished_children.append((parcel.name, parcel.id, parcel.infusion.life_cycle.name))
+        self.log(f"Observed child finish: {parcel.name}", markers=["INFUSION_NOTIFIED"])
+
+
+class LifecycleHooksFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": True,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.p1 = CrucialKwargParent()
+        self.p2 = LateMarkCrucialParent()
+        self.sup = NonCrucialSupervisor()
+
+
+def test_atomic_crucial_kwarg_safety_net_and_infusion_finished_parcel():
+    app = LifecycleHooksFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Crucial & Non-Crucial Infusion Hooks")
+            .add_step("Verify crucial=True, Infusion Parcel & Dead Child")
+                .expect(tonic="CrucialKwargParent", on_log_marker="CRUCIAL_KWARG_OK")
+                .and_expect(tonic="Supervisor", on_log_marker="INFUSION_NOTIFIED")
+                .and_expect(tonic="AlreadyDeadChild", on_sparkle="ttse__on_finished")
+                .on_match(trigger_sparkle=("LateMarkParent", "ttsc__mark_after_death", ()))
+                .end_step()
+            .add_step("Verify Late mark_crucial Safety Net Finished Parent")
+                .expect(tonic="LateMarkParent", on_log_marker="LATE_MARK_OK")
+                .end_step()
+        )
+        trace = scenario.execute(timeout_sec=3.0)
+        assert trace.result() is True
+        assert app.sup.life_cycle.is_in_use() is True
+        assert len(app.sup.finished_children) == 1
+        assert app.sup.finished_children[0][0] == "TempWorker"
+    finally:
+        cat = app.ledger.get_catalyst("FastChildCat")
+        if cat:
+            cat.stop()
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 4: Tightened Zombie Shield Blocks Late ttse__ After FINISHING / FINISHED
+# ==============================================================================
+class ZombieTargetTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="ZombieTarget")
+        self.events = []
+
+    def ttse__on_start(self):
+        self.to_state("ACTIVE")
+
+    def ttse_ACTIVE__on_enter(self):
+        self.log("Active", markers=["ZOMBIE_ACTIVE"])
+
+    def ttsc__begin_teardown_and_queue_late_event(self):
+        self.ttsc__finish()
+        # Queued right after ttsc__finish -> arrives while FINISHING; must be blocked!
+        self.ttse__on_late_callback("during_finishing")
+
+    def ttse_ACTIVE__on_exit(self):
+        self.events.append("on_exit")
+
+    def ttse__on_finishing(self):
+        self.events.append("on_finishing")
+
+    def ttse__on_finished(self):
+        self.events.append("on_finished")
+        self.log("Zombie finished", markers=["ZOMBIE_FINISHED"])
+
+    def ttse__on_late_callback(self, phase):
+        self.events.append(f"ILLEGAL:{phase}")
+
+
+class ZombieFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.target = ZombieTargetTonic()
+
+
+def test_zombie_shield_blocks_late_ttse_during_finishing_and_after_finished():
+    app = ZombieFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Tightened Zombie Shield")
+            .add_step("Active -> Trigger Finish + Late Event")
+                .expect(tonic="ZombieTarget", on_log_marker="ZOMBIE_ACTIVE")
+                .on_match(
+                    trigger_sparkle=(
+                        "ZombieTarget",
+                        "ttsc__begin_teardown_and_queue_late_event",
+                        (),
+                    )
+                )
+                .end_step()
+            .add_step("Verify Teardown Completed Without Late Callback")
+                .expect(tonic="ZombieTarget", on_log_marker="ZOMBIE_FINISHED")
+                .end_step()
+        )
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+
+        # Queue another late event after FINISHED -> must also be dropped cleanly
+        app.target.ttse__on_late_callback("after_finished")
+        assert app.target.events == ["on_exit", "on_finishing", "on_finished"]
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 5: Atomic Ghost-Child Rejection in ttLedger.register_tonic
+# ==============================================================================
+def test_ledger_rejects_child_registration_for_finishing_parent():
+    class DummyTonic(ttTonic):
+        def ttse__on_start(self):
+            self.to_state("RUNNING")
+
+    class DummyFormula(ttFormula):
+        def creating_formula(self):
+            return {
+                "tasktonic/distiller": "testing",
+                "tasktonic/distiller/real_time": False,
+                "tasktonic/distiller/output": "none",
+            }
+
+        def creating_starting_tonics(self):
+            self.parent = DummyTonic(name="DyingParent")
+
+    app = DummyFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Ghost Child Rejection")
+            .add_step("Parent Running")
+                .expect(tonic="DyingParent", on_state="RUNNING")
+                .end_step()
+        )
+        assert scenario.execute(timeout_sec=2.0).result() is True
+
+        # Atomically mark parent as finishing in Ledger -> registering a child must raise
+        app.ledger.mark_finishing(app.parent)
+        ghost = object.__new__(DummyTonic)
+        ghost.name = "GhostChild"
+        ghost._resolved_flavor = {}
+        with pytest.raises(RuntimeError, match="is tearing down"):
+            app.ledger.register_tonic(ghost, base=app.parent)
+    finally:
+        app.finish_distilling(reset_framework=True)
+```
+
+## `File: testing/_tasktonic/test_15_init_contract.py`
+```python
+# testing/_tasktonic/test_15_init_contract.py
+import pytest
+
+from TaskTonic import (
+    ttFormula,
+    ttShutdownMode,
+    ttStartParcel,
+    ttStateParcel,
+    ttStore,
+    ttTimerSingleShot,
+    ttTonic,
+)
+from TaskTonic.ttTonicSparkleMixin import TaskTonicSyntaxError
+
+
+# ==============================================================================
+# TEST 1: Hard Pure Python __init__ Guard + Clean Rollback on Exception
+# ==============================================================================
+class GoodChild(ttTonic):
+    pass
+
+
+class IllegalChildInInit(ttTonic):
+    def __init__(self):
+        super().__init__(name="IllegalChildHost")
+        GoodChild(name="ForbiddenChild")
+
+
+class IllegalTimerInInit(ttTonic):
+    def __init__(self):
+        super().__init__(name="IllegalTimerHost")
+        ttTimerSingleShot(seconds=1.0, name="forbidden_tmr")
+
+
+class IllegalStateInInit(ttTonic):
+    def __init__(self):
+        super().__init__(name="IllegalStateHost")
+        self.to_state("ACTIVE")
+
+
+class IllegalLogInInit(ttTonic):
+    def __init__(self):
+        super().__init__(name="IllegalLogHost")
+        self.log("Forbidden log in init")
+
+
+class IllegalSparkleInInit(ttTonic):
+    def __init__(self):
+        super().__init__(name="IllegalSparkleHost")
+        self.ttsc__ping()
+
+    def ttsc__ping(self):
+        pass
+
+
+class FlakySingleton(ttTonic):
+    _tt_flavor = {"name": "FlakySing", "scope": "SINGLETON"}
+    should_fail = True
+
+    def __init__(self):
+        super().__init__()
+        if FlakySingleton.should_fail:
+            raise ValueError("Init exploded cleanly")
+        self.ready = True
+
+
+class GuardRunnerTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="GuardRunner")
+        # Pure Python + thread-safe ttStore cursor in __init__ MUST be allowed
+        self.cfg_node = ttStore("init_cfg").at("settings")
+        self.all_passed = False
+
+    def ttse__on_start(self):
+        with pytest.raises(RuntimeError, match="Pure Python __init__ Violation"):
+            IllegalChildInInit()
+
+        with pytest.raises(RuntimeError, match="Pure Python __init__ Violation"):
+            IllegalTimerInInit()
+
+        with pytest.raises(RuntimeError, match="Pure Python __init__ Violation"):
+            IllegalStateInInit()
+
+        with pytest.raises(RuntimeError, match="Pure Python __init__ Violation"):
+            IllegalLogInInit()
+
+        with pytest.raises(RuntimeError, match="Pure Python __init__ Violation"):
+            IllegalSparkleInInit()
+
+        # Verify zero residue in Ledger from any of the failed initializations
+        for bad_name in (
+            "IllegalChildHost",
+            "IllegalTimerHost",
+            "IllegalStateHost",
+            "IllegalLogHost",
+            "IllegalSparkleHost",
+        ):
+            assert self.ledger.get_tonic_by_name(bad_name) is None
+
+        # Verify Singleton rollback on exception allows a clean subsequent retry
+        FlakySingleton.should_fail = True
+        with pytest.raises(ValueError, match="Init exploded cleanly"):
+            FlakySingleton()
+        assert self.ledger.get_singleton("FlakySing") is None
+
+        FlakySingleton.should_fail = False
+        ok_sing = FlakySingleton()
+        assert ok_sing.ready is True
+        assert self.ledger.get_singleton("FlakySing") is ok_sing
+
+        self.all_passed = True
+        self.log("Init guard & rollback verified", markers=["GUARD_OK"])
+
+
+class GuardFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.runner = GuardRunnerTonic()
+
+
+def test_init_guard_blocks_tasktonic_calls_and_rolls_back_cleanly():
+    app = GuardFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Pure Python __init__ Guard & Rollback")
+            .add_step("Verify All Guard Checks")
+                .expect(tonic="GuardRunner", on_log_marker="GUARD_OK")
+                .on_match(dassert=("all_passed", True))
+                .end_step()
+        )
+        assert scenario.execute(timeout_sec=2.0).result() is True
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 2: ttStartParcel, ttStateParcel, get_state() & Cross-Catalyst Init Copy
+# ==============================================================================
+class BgParcelWorker(ttTonic):
+    _tt_flavor = {
+        "catalyst": {
+            "name": "InitCopyBgCat",
+            "shutdown_mode": ttShutdownMode.DEPLETING,
+        },
+    }
+
+    def __init__(self, cfg_dict, payload=None):
+        super().__init__(name="BgParcelWorker", payload=payload)
+        # Mutate our local copy during __init__ to verify caller's dict is untouched
+        cfg_dict["worker_mutated"] = True
+        self.cfg = cfg_dict
+        self.start_info = None
+        self.state_trace = []
+
+    def ttse__on_start(self, parcel: ttStartParcel):
+        self.start_info = (parcel.payload, parcel.get("payload"), self.cfg["mode"])
+        self.to_state("RUNNING", payload={"reason": "boot"})
+
+    def ttse_RUNNING__on_enter(self, parcel: ttStateParcel):
+        self.state_trace.append(
+            ("enter_running", parcel.old_state, parcel.new_state, parcel.layer, parcel.payload)
+        )
+        assert self.get_state() == ("RUNNING", None)
+        self.to_sub_state("HEATING", payload="target=90C")
+
+    def ttse_RUNNING_HEATING__on_enter(self, parcel: ttStateParcel):
+        self.state_trace.append(
+            ("enter_heating", parcel.old_state, parcel.new_state, parcel.payload)
+        )
+        self.to_state("IDLE", payload={"done": True})
+
+    def ttse_RUNNING_HEATING__on_exit(self, parcel: ttStateParcel):
+        self.state_trace.append(
+            ("exit_heating", parcel.old_state, parcel.new_state, parcel.payload)
+        )
+
+    def ttse_IDLE__on_enter(self, parcel: ttStateParcel):
+        self.state_trace.append(
+            ("enter_idle", parcel.old_state, parcel.new_state, parcel.payload)
+        )
+        self.log("Worker completed parcels", markers=["PARCEL_WORKER_DONE"])
+
+
+class ParcelHostFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": True,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.caller_cfg = {"mode": "turbo"}
+        self.worker = BgParcelWorker(self.caller_cfg, payload={"seed": 42})
+
+
+def test_start_parcel_state_parcel_and_cross_catalyst_init_copy():
+    app = ParcelHostFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("ttStartParcel & ttStateParcel")
+            .add_step("Worker Completed Transitions")
+                .expect(tonic="BgParcelWorker", on_log_marker="PARCEL_WORKER_DONE")
+                .end_step()
+        )
+        assert scenario.execute(timeout_sec=2.0).result() is True
+
+        # Cross-Catalyst init safe-copy protected caller's dict
+        assert "worker_mutated" not in app.caller_cfg
+        assert app.worker.start_info == ({"seed": 42}, {"seed": 42}, "turbo")
+
+        assert app.worker.state_trace == [
+            ("enter_running", (None, None), ("RUNNING", None), 0, {"reason": "boot"}),
+            ("enter_heating", ("RUNNING", None), ("RUNNING", "HEATING"), "target=90C"),
+            ("exit_heating", ("RUNNING", "HEATING"), ("IDLE", None), {"done": True}),
+            ("enter_idle", ("RUNNING", "HEATING"), ("IDLE", None), {"done": True}),
+        ]
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 3: Custom-Prefix Multi-Dunder Routing (e.g. ttqt__widget__signal)
+# ==============================================================================
+def test_custom_prefix_allows_multi_dunder_while_core_prefixes_stay_strict():
+    class QtStyleTonic(ttTonic):
+        _tt_custom_prefixes = ("scoop", "ttqt")
+
+        def __init__(self):
+            super().__init__(name="QtStyle")
+            self.hits = []
+
+        def ttse__on_start(self):
+            self.to_state("IDLE")
+
+        def ttqt_IDLE__btn_start__clicked(self):
+            self.hits.append("IDLE_CLICK")
+            self.to_state("ACTIVE")
+
+        def ttqt__btn_start__clicked(self):
+            self.hits.append("GENERIC_CLICK")
+            self.log("Qt generic click", markers=["QT_DONE"])
+
+    assert "ttqt__btn_start__clicked" in QtStyleTonic._tt_interfaces
+    assert "IDLE" in QtStyleTonic._tt_states
+
+    # Core prefixes still strictly reject multiple '__'
+    with pytest.raises(TaskTonicSyntaxError, match="has multiple '__'"):
+        class BadCoreMultiDunder(ttTonic):
+            _tt_custom_prefixes = ("scoop", "ttqt")
+
+            def ttsc__sub__action(self):
+                pass
+
+    class QtRoutingFormula(ttFormula):
+        def creating_formula(self):
+            return {
+                "tasktonic/distiller": "testing",
+                "tasktonic/distiller/real_time": False,
+                "tasktonic/distiller/output": "none",
+            }
+
+        def creating_starting_tonics(self):
+            self.qt = QtStyleTonic()
+
+    app = QtRoutingFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Custom Prefix Multi-Dunder State Routing")
+            .add_step("IDLE Ready -> Fire Qt Signal Twice")
+                .expect(tonic="QtStyle", on_state="IDLE")
+                .on_match(
+                    trigger_sparkle=[
+                        ("QtStyle", "ttqt__btn_start__clicked", ()),
+                        ("QtStyle", "ttqt__btn_start__clicked", ()),
+                    ]
+                )
+                .end_step()
+            .add_step("Generic Click Handled In ACTIVE")
+                .expect(tonic="QtStyle", on_log_marker="QT_DONE")
+                .on_match(dassert=("hits", ["IDLE_CLICK", "GENERIC_CLICK"]))
+                .end_step()
+        )
+        assert scenario.execute(timeout_sec=2.0).result() is True
+    finally:
+        app.finish_distilling(reset_framework=True)
+```
+
+## `File: testing/_tasktonic/test_16_regressions.py`
+```python
+# testing/_tasktonic/test_16_regressions.py
+from TaskTonic import (
+    ttFormula,
+    ttLC,
+    ttPlacebo,
+    ttStore,
+    ttStoreCollector,
+    ttStoreParcel,
+    ttStoreProcessor,
+    ttTonic,
+    ttTimerSingleShot,
+)
+
+
+# ==============================================================================
+# TEST 1: ttPlacebo Never Executes Production Lifecycle Hooks on Substituted Class
+# ==============================================================================
+class ProductionHardwareService(ttTonic):
+    _tt_flavor = {
+        "name": "ProdHwService",
+        "scope": "SERVICE",
+    }
+
+    def __init__(self, device_path="/dev/real_hw"):
+        super().__init__()
+        self.device_path = device_path
+
+    def ttse__on_start(self):
+        raise RuntimeError("Production ttse__on_start MUST NOT run under ttPlacebo!")
+
+    def ttse__on_service_base_added(self, parcel):
+        raise RuntimeError("Production ttse__on_service_base_added MUST NOT run under ttPlacebo!")
+
+    def ttse__on_remove_service_base(self, parcel):
+        raise RuntimeError("Production ttse__on_remove_service_base MUST NOT run under ttPlacebo!")
+
+    def ttse__on_finishing(self):
+        raise RuntimeError("Production ttse__on_finishing MUST NOT run under ttPlacebo!")
+
+    def ttse__on_finished(self):
+        raise RuntimeError("Production ttse__on_finished MUST NOT run under ttPlacebo!")
+
+    def ttsc__send_cmd(self, cmd):
+        raise RuntimeError("Production ttsc__send_cmd MUST NOT run under ttPlacebo!")
+
+
+class CustomServicePlacebo(ttPlacebo):
+    def ttse__on_start(self):
+        self.custom_started = True
+        self.log("Custom placebo started", markers=["CUSTOM_PLACEBO_START"])
+
+
+class ServiceClientTUT(ttTonic):
+    def __init__(self):
+        super().__init__(name="SvcClientTUT")
+        self.hw = None
+
+    def ttse__on_start(self):
+        self.hw = ProductionHardwareService(device_path="/dev/ttyUSB0")
+        self.hw.ttsc__send_cmd("PING")
+        self.log("Client sent command", markers=["CLIENT_SENT"])
+
+
+class PlaceboServiceFormula(ttFormula):
+    def __init__(self, with_tonic=None):
+        self.with_tonic = with_tonic
+        super().__init__()
+
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.distiller.substitute(
+            ProductionHardwareService,
+            with_tonic=self.with_tonic,
+            name="ProdHwService",
+        )
+        self.client = ServiceClientTUT()
+
+
+def test_placebo_blocks_production_lifecycle_hooks_and_auto_tears_down_service():
+    app = PlaceboServiceFormula(with_tonic=None)
+    try:
+        scenario = (
+            app.distiller.create_scenario("Placebo Service Isolation")
+            .add_step("Intercept Command Without Running Production Hooks")
+                .expect(tonic="ProdHwService", on_sparkle="ttsc__send_cmd")
+                .on_match(trigger_sparkle=("SvcClientTUT", "ttsc__finish", ()))
+                .end_step()
+            .add_step("Service Placebo Auto-Finishes When Last Client Leaves")
+                .expect(tonic="ProdHwService", on_sparkle="ttse__on_finished")
+                .end_step()
+        )
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+
+        placebo = app.client.hw
+        assert placebo.life_cycle == ttLC.FINISHED
+        # Only user command was recorded, NOT internal _ttss__ / lifecycle hooks
+        assert [call[0] for call in placebo.recorded_calls] == ["ttsc__send_cmd"]
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+def test_custom_placebo_subclass_own_lifecycle_hook_still_runs():
+    app = PlaceboServiceFormula(with_tonic=CustomServicePlacebo)
+    try:
+        scenario = (
+            app.distiller.create_scenario("Custom Placebo Subclass Hook")
+            .add_step("Custom Placebo Started & Intercepted Command")
+                .expect(tonic="ProdHwService", on_log_marker="CUSTOM_PLACEBO_START")
+                .and_expect(tonic="ProdHwService", on_sparkle="ttsc__send_cmd")
+                .end_step()
+        )
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+        assert getattr(app.client.hw, "custom_started", False) is True
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 2: Collector pause()/resume() in Throttle, Batch+max_wait & Crucial Processor
+# ==============================================================================
+class CollectorRegressionTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="ColReg")
+        self.store = ttStore("col_reg")
+        self.throttle_vals = []
+        self.batch_snapshots = []
+
+    def ttse__on_start(self):
+        self.thr_col = ttStoreCollector(
+            self.store.at("thr/val"),
+            name="thr",
+            mode="throttle",
+            interval=1.0,
+        )
+        self.batch_col = ttStoreCollector(
+            self.store.at("bat/val"),
+            name="bat",
+            pulse=True,
+            mode="batch",
+            batch_size=3,
+            max_wait=1.0,
+            drain=True,
+        )
+        self.proc = ttStoreProcessor(
+            source=self.store.at("proc/in"),
+            target=self.store.at("proc/out"),
+            func=lambda p: p.val * 2,
+            name="CrucialProc",
+            crucial=True,
+        )
+        self.log("Collectors ready", markers=["COL_READY"])
+
+    def ttsc__step_pause_throttle(self):
+        self.store["thr/val"] = 1
+        self.thr_col.pause()
+        self.store["thr/val"] = 2
+        self.thr_col.resume()
+        self.store["thr/val"] = 3
+
+    def ttsc__step_batch_fill_first(self):
+        # Start batch #1 at t=0.0 (arms max_wait for t=1.0) and trigger batch #2 at t=0.6
+        self.store["bat/val"] = "A1"
+        ttTimerSingleShot(
+            seconds=0.6,
+            on_trigger=self.ttsc__step_batch_complete_and_start_second,
+        )
+
+    def ttsc__step_batch_complete_and_start_second(self, parcel=None):
+        # Runs at t=0.6: finishes batch #1 (size=3) and starts batch #2 ('B1')
+        self.store["bat/val"] = "A2"
+        self.store["bat/val"] = "A3"
+        self.store["bat/val"] = "B1"
+        self.log("Batch 2 started", markers=["BAT2_STARTED"])
+
+    def ttse__on_store_thr(self, parcel: ttStoreParcel):
+        self.throttle_vals.append(parcel.val)
+        self.log(f"Thr={parcel.val}", markers=[f"THR_{parcel.val}"])
+
+    def ttse__on_store_bat(self, parcel: ttStoreParcel):
+        self.batch_snapshots.append((round(parcel.timestamp, 2), parcel.samples))
+        self.log(
+            f"Bat={parcel.samples}",
+            markers=[f"BAT_N_{len(self.batch_snapshots)}"],
+        )
+
+
+class CollectorRegressionFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.reg = CollectorRegressionTonic()
+
+def test_collector_pause_resume_throttle_batch_max_wait_and_crucial_processor():
+    app = CollectorRegressionFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Collector Pause/Resume & Batch MaxWait")
+            .add_step("Ready -> Test Throttle Pause/Resume & Start Batch 1")
+                .expect(tonic="ColReg", on_log_marker="COL_READY")
+                .on_match(
+                    trigger_sparkle=[
+                        ("ColReg", "ttsc__step_pause_throttle", ()),
+                        ("ColReg", "ttsc__step_batch_fill_first", ()),
+                    ],
+                )
+                .end_step()
+            .add_step("Verify Throttle Resumed Immediately -> Jump 0.6s")
+                .expect(tonic="ColReg", on_log_marker="THR_3")
+                .on_match(
+                    dassert=("throttle_vals", [1, 3]),
+                    fast_forward_sec=0.6,
+                )
+                .end_step()
+            .add_step("At t=0.6s Batch 1 Complete & Batch 2 Started -> Jump 1.1s to t=1.7s")
+                .expect(tonic="ColReg", on_log_marker="BAT_N_1")
+                .and_expect(tonic="ColReg", on_log_marker="BAT2_STARTED")
+                .on_match(
+                    dassert=(
+                        lambda ctx: ctx.tonic.batch_snapshots[0][1] == ("A1", "A2", "A3"),
+                        "Batch 1 samples mismatch",
+                    ),
+                    fast_forward_sec=1.1,
+                )
+                .end_step()
+            .add_step("Batch 2 Flushes Only After Full max_wait (t>=1.6s)")
+                .expect(tonic="ColReg", on_log_marker="BAT_N_2")
+                .on_match(
+                    dassert=[
+                        (
+                            lambda ctx: ctx.tonic.batch_snapshots[1][1] == ("B1",),
+                            "Batch 2 samples mismatch",
+                        ),
+                        (
+                            lambda ctx: ctx.tonic.batch_snapshots[1][0] >= 1.6,
+                            "Batch 2 flushed too early due to stale max_wait timer",
+                        ),
+                    ],
+                )
+                .end_step()
+        )
+
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+        assert app.reg.proc.id in app.ledger.crucial_infusions
+    finally:
+        app.finish_distilling(reset_framework=True)
+```
+
+## `File: testing/craft_timers/test_01_scheduled_timers.py`
+```python
+# testing/tasktonic/test_01_scheduled_timers.py
+from datetime import datetime
+import pytest
+
+from TaskTonic import ttFormula, ttTime, ttTimerParcel, ttTonic
+from TaskTonic.ttCraft import (
+    stime,
+    ttTimerEveryDay,
+    ttTimerEveryHour,
+    ttTimerEveryMinute,
+    ttTimerEveryMonth,
+    ttTimerEveryWeek,
+    ttTimerEveryYear,
+)
+
+
+def _wall_dt(trigger_at: float) -> datetime:
+    """Converts a Catalyst trigger_at timestamp back to local wall-clock datetime."""
+    return datetime.fromtimestamp(trigger_at + ttTime.wall_offset())
+
+
+# ==============================================================================
+# TEST 1: EveryMinute (float seconds), EveryHour, EveryDay & EveryWeek
+# ==============================================================================
+class ShortCycleScheduledTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="ShortSched")
+        self.min_hits = []
+        self.hour_hits = []
+        self.day_hits = []
+        self.week_hits = []
+
+    def ttse__on_start(self):
+        self.t_min = ttTimerEveryMinute(second=2.5, name="min_tick", payload={"tag": "m"})
+        self.t_hour = ttTimerEveryHour(time_str="15:00", name="hour_tick")
+        self.t_day = ttTimerEveryDay(time_str="05:30:00", name="day_tick")
+        self.t_week = ttTimerEveryWeek(day="sunday", hour=2, name="week_backup")
+        self.log("Short scheduled timers ready", markers=["SHORT_READY"])
+
+    def ttse__on_tmr_min_tick(self, parcel: ttTimerParcel):
+        self.min_hits.append((_wall_dt(parcel.trigger_at), parcel.payload))
+        self.log("Min tick", markers=[f"MIN_{len(self.min_hits)}"])
+
+    def ttse__on_hour_tick(self, parcel: ttTimerParcel):
+        self.hour_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("Hour tick", markers=[f"HOUR_{len(self.hour_hits)}"])
+
+    def ttse__on_day_tick(self, parcel: ttTimerParcel):
+        self.day_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("Day tick", markers=[f"DAY_{len(self.day_hits)}"])
+
+    def ttse__on_week_backup(self, parcel: ttTimerParcel):
+        self.week_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("Week tick", markers=[f"WEEK_{len(self.week_hits)}"])
+
+
+class ShortScheduledFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.sched = ShortCycleScheduledTonic()
+
+
+def test_every_minute_hour_day_and_week_in_virtual_time():
+    # Anchor virtual clock to Saturday 2026-06-13 23:59:50 (no DST transition nearby)
+    anchor_dt = datetime(2026, 6, 13, 23, 59, 50)
+    app = ShortScheduledFormula()
+    ttTime.set_virtual_epoch(anchor_dt.timestamp())
+
+    try:
+        scenario = (
+            app.distiller.create_scenario("Short-Cycle Scheduled Timers")
+            # 1. Start at 23:59:50 -> jump 75s to 00:01:05 (expect 2 min ticks at 00:00:02.5 & 00:01:02.5)
+            .add_step("Ready & Advance 75s")
+                .expect(tonic="ShortSched", on_log_marker="SHORT_READY")
+                .on_match(fast_forward_sec=75.0)
+                .end_step()
+            # 2. After 2nd minute tick -> stop minute timer, jump to 02:15:30 (Sunday)
+            .add_step("Verify 2 Minute Ticks & Advance to Sunday 02:15:30")
+                .expect(tonic="ShortSched", on_log_marker="MIN_2")
+                .on_match(
+                    callback=lambda ctx: ctx.tonic.t_min.stop(),
+                    fast_forward_sec=(
+                        datetime(2026, 6, 14, 2, 15, 30).timestamp()
+                        - (anchor_dt.timestamp() + 75.0)
+                    ),
+                )
+                .end_step()
+            # 3. Verify 3 hourly hits (00:15, 01:15, 02:15) and Sunday 02:00 weekly backup,
+            #    then jump to Monday 05:31:00 to catch 2 daily ticks (Sun 05:30 & Mon 05:30)
+            .add_step("Verify Hour & Week Ticks -> Advance to Monday 05:31")
+                .expect(tonic="ShortSched", on_log_marker="HOUR_3")
+                .and_expect(tonic="ShortSched", on_log_marker="WEEK_1")
+                .on_match(
+                    callback=lambda ctx: ctx.tonic.t_hour.stop(),
+                    fast_forward_sec=(
+                        datetime(2026, 6, 15, 5, 31, 0).timestamp()
+                        - datetime(2026, 6, 14, 2, 15, 30).timestamp()
+                    ),
+                )
+                .end_step()
+            .add_step("Verify 2 Daily Ticks")
+                .expect(tonic="ShortSched", on_log_marker="DAY_2")
+                .end_step()
+        )
+
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+
+        # Verify float seconds and ttTimerParcel payload
+        assert len(app.sched.min_hits) == 2
+        assert app.sched.min_hits[0][0] == datetime(2026, 6, 14, 0, 0, 2, 500000)
+        assert app.sched.min_hits[1][0] == datetime(2026, 6, 14, 0, 1, 2, 500000)
+        assert app.sched.min_hits[0][1] == {"tag": "m"}
+
+        # Verify hourly rollovers
+        assert app.sched.hour_hits == [
+            datetime(2026, 6, 14, 0, 15, 0),
+            datetime(2026, 6, 14, 1, 15, 0),
+            datetime(2026, 6, 14, 2, 15, 0),
+        ]
+
+        # Verify weekly backup on Sunday 02:00
+        assert app.sched.week_hits == [datetime(2026, 6, 14, 2, 0, 0)]
+
+        # Verify daily hits on Sunday & Monday 05:30
+        assert app.sched.day_hits == [
+            datetime(2026, 6, 14, 5, 30, 0),
+            datetime(2026, 6, 15, 5, 30, 0),
+        ]
+
+        # Verify __str__ formatting and cleanup on finish()
+        assert "expires @" in str(app.sched.t_day)
+        assert stime(anchor_dt.timestamp()).startswith("sat 2026-06-13")
+
+        app.sched.finish()
+        app.finish_distilling()
+        assert len(app.sched.catalyst.drops) == 0
+    finally:
+        app.reset_framework()
+
+
+# ==============================================================================
+# TEST 2: EveryMonth (day=-1 across Leap Feb & Apr, plus weekday in_week=1 / -1)
+# ==============================================================================
+class MonthlyScheduledTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="MonthSched")
+        self.month_end_hits = []
+        self.first_wed_hits = []
+        self.last_wed_hits = []
+
+    def ttse__on_start(self):
+        # Last day of every month at 23:59:59 (tests Jan 31 -> Feb 29 -> Mar 31 -> Apr 30)
+        self.t_end = ttTimerEveryMonth(day=-1, time_str="23:59:59", name="month_end")
+        # First Wednesday at 10:00
+        self.t_first_wed = ttTimerEveryMonth(day="wednesday", in_week=1, hour=10, name="first_wed")
+        # Last Wednesday at 10:00
+        self.t_last_wed = ttTimerEveryMonth(day="wednesday", in_week=-1, hour=10, name="last_wed")
+        self.log("Monthly timers ready", markers=["MONTH_READY"])
+
+    def ttse__on_month_end(self, parcel: ttTimerParcel):
+        self.month_end_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("Month end", markers=[f"MEND_{len(self.month_end_hits)}"])
+
+    def ttse__on_first_wed(self, parcel: ttTimerParcel):
+        self.first_wed_hits.append(_wall_dt(parcel.trigger_at))
+
+    def ttse__on_last_wed(self, parcel: ttTimerParcel):
+        self.last_wed_hits.append(_wall_dt(parcel.trigger_at))
+
+
+class MonthlyScheduledFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.sched = MonthlyScheduledTonic()
+
+
+def test_every_month_negative_day_leap_year_and_relational_weekdays():
+    # Anchor in leap year 2024 on Jan 31 23:59:50
+    anchor_dt = datetime(2024, 1, 31, 23, 59, 50)
+    target_dt = datetime(2024, 5, 1, 0, 1, 0)
+    app = MonthlyScheduledFormula()
+    ttTime.set_virtual_epoch(anchor_dt.timestamp())
+
+    try:
+        scenario = (
+            app.distiller.create_scenario("Monthly Leap Year & Weekday Rollover")
+            .add_step("Ready & Advance Across Jan->Apr 2024")
+                .expect(tonic="MonthSched", on_log_marker="MONTH_READY")
+                .on_match(fast_forward_sec=target_dt.timestamp() - anchor_dt.timestamp())
+                .end_step()
+            .add_step("Verify 4 Month-End Triggers (No Skipped Months)")
+                .expect(tonic="MonthSched", on_log_marker="MEND_4")
+                .end_step()
+        )
+
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+
+        # Must hit Jan 31, Feb 29 (leap!), Mar 31, and Apr 30 without skipping Feb or Apr
+        assert app.sched.month_end_hits == [
+            datetime(2024, 1, 31, 23, 59, 59),
+            datetime(2024, 2, 29, 23, 59, 59),
+            datetime(2024, 3, 31, 23, 59, 59),
+            datetime(2024, 4, 30, 23, 59, 59),
+        ]
+
+        # First Wednesdays of Feb, Mar, Apr 2024
+        assert app.sched.first_wed_hits == [
+            datetime(2024, 2, 7, 10, 0, 0),
+            datetime(2024, 3, 6, 10, 0, 0),
+            datetime(2024, 4, 3, 10, 0, 0),
+        ]
+
+        # Last Wednesdays of Feb, Mar, Apr 2024
+        assert app.sched.last_wed_hits == [
+            datetime(2024, 2, 28, 10, 0, 0),
+            datetime(2024, 3, 27, 10, 0, 0),
+            datetime(2024, 4, 24, 10, 0, 0),
+        ]
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 3: EveryYear (Absolute Date, Negative Day, Weekday-in-Month, ISO Week)
+# ==============================================================================
+class YearlyScheduledTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="YearSched")
+        self.year_end_hits = []
+        self.last_feb_mon_hits = []
+        self.iso_w1_hits = []
+
+    def ttse__on_start(self):
+        self.t_yend = ttTimerEveryYear(month="december", day=-1, time_str="23:59:59", name="year_end")
+        self.t_feb_mon = ttTimerEveryYear(
+            month="february", day="monday", in_week=-1, time_str="09:56:45", name="last_feb_mon"
+        )
+        self.t_iso = ttTimerEveryYear(week=1, day="tuesday", hour=8, name="iso_w1_tue")
+        self.log("Yearly timers ready", markers=["YEAR_READY"])
+
+    def ttse__on_year_end(self, parcel: ttTimerParcel):
+        self.year_end_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("Year end", markers=[f"YEND_{len(self.year_end_hits)}"])
+
+    def ttse__on_last_feb_mon(self, parcel: ttTimerParcel):
+        self.last_feb_mon_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("Last Feb Mon", markers=[f"FEBMON_{len(self.last_feb_mon_hits)}"])
+
+    def ttse__on_iso_w1_tue(self, parcel: ttTimerParcel):
+        self.iso_w1_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("ISO W1 Tue", markers=[f"ISOW1_{len(self.iso_w1_hits)}"])
+
+
+class YearlyScheduledFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.sched = YearlyScheduledTonic()
+
+
+def test_every_year_absolute_weekday_and_iso_week():
+    # Anchor on 2025-12-29 00:00:00 (Monday of ISO 2026-W01!)
+    anchor_dt = datetime(2025, 12, 29, 0, 0, 0)
+    target_dt = datetime(2027, 3, 1, 0, 0, 0)
+    app = YearlyScheduledFormula()
+    ttTime.set_virtual_epoch(anchor_dt.timestamp())
+
+    try:
+        scenario = (
+            app.distiller.create_scenario("Yearly Scheduled Timers")
+            .add_step("Ready & Advance Across 2026->2027")
+                .expect(tonic="YearSched", on_log_marker="YEAR_READY")
+                .on_match(fast_forward_sec=target_dt.timestamp() - anchor_dt.timestamp())
+                .end_step()
+            .add_step("Verify All 2-Year Triggers")
+                .expect(tonic="YearSched", on_log_marker="YEND_2")
+                .and_expect(tonic="YearSched", on_log_marker="FEBMON_2")
+                .and_expect(tonic="YearSched", on_log_marker="ISOW1_2")
+                .end_step()
+        )
+
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+
+        assert app.sched.year_end_hits == [
+            datetime(2025, 12, 31, 23, 59, 59),
+            datetime(2026, 12, 31, 23, 59, 59),
+        ]
+
+        # Last Monday of February in 2026 (Feb 23) and 2027 (Feb 22)
+        assert app.sched.last_feb_mon_hits == [
+            datetime(2026, 2, 23, 9, 56, 45),
+            datetime(2027, 2, 22, 9, 56, 45),
+        ]
+
+        # ISO Week 1 Tuesday: 2026-W01-Tue is 2025-12-30; 2027-W01-Tue is 2027-01-05
+        assert app.sched.iso_w1_hits == [
+            datetime(2025, 12, 30, 8, 0, 0),
+            datetime(2027, 1, 5, 8, 0, 0),
+        ]
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 4: Validation Errors & Control Methods (start / stop / restart)
+# ==============================================================================
+class ValidationTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="ValTonic")
+        self.validation_passed = False
+
+    def ttse__on_start(self):
+        with pytest.raises(ValueError, match="Both month and week"):
+            ttTimerEveryYear(month=1, week=1, day=1)
+
+        with pytest.raises(ValueError, match="Invalid month"):
+            ttTimerEveryYear(month=13, day=1)
+
+        with pytest.raises(ValueError, match="Invalid month"):
+            ttTimerEveryYear(month="notamonth", day=1)
+
+        with pytest.raises(ValueError, match="Invalid week"):
+            ttTimerEveryYear(week=54, day="monday")
+
+        with pytest.raises(ValueError, match="Invalid day"):
+            ttTimerEveryMonth(day=0)
+
+        with pytest.raises(ValueError, match="Invalid weekday"):
+            ttTimerEveryWeek(day=7)
+
+        with pytest.raises(ValueError, match="Too many time elements"):
+            ttTimerEveryHour(time_str="01:02:03")
+
+        with pytest.raises(ValueError, match="Invalid hour"):
+            ttTimerEveryDay(hour=24)
+
+        # Verify start() on running timer raises RuntimeError, while stop()/restart() work
+        tmr = ttTimerEveryMinute(second=10, name="ctrl_tmr")
+        with pytest.raises(RuntimeError, match="already running"):
+            tmr.start()
+        tmr.stop()
+        assert tmr.trigger_at == -1
+        tmr.restart()
+        assert tmr.trigger_at >= 0
+        tmr.remove()
+
+        self.validation_passed = True
+        self.log("Validation checks passed", markers=["VAL_OK"])
+
+    def ttse__on_timer(self, parcel: ttTimerParcel):
+        pass
+
+
+class ValidationScheduledFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.val = ValidationTonic()
+
+
+def test_scheduled_timer_validation_and_controls():
+    app = ValidationScheduledFormula()
+    try:
+        scenario = (
+            app.distiller.create_scenario("Scheduled Timer Validation")
+            .add_step("Verify Validation")
+                .expect(tonic="ValTonic", on_log_marker="VAL_OK")
+                .on_match(dassert=("validation_passed", True))
+                .end_step()
+        )
+        assert scenario.execute(timeout_sec=2.0).result() is True
+    finally:
+        app.finish_distilling(reset_framework=True)
+```
+
+## `File: testing/craft_timers/test_02_scheduled_expiration.py`
+```python
+# testing/craft_timers/test_02_scheduled_expiration.py
+import calendar as cal
+from datetime import date, datetime, timedelta
+
+from TaskTonic import ttFormula, ttTime, ttTimerParcel, ttTimerSingleShot, ttTonic
+from TaskTonic.ttCraft import (
+    ttTimerEveryDay,
+    ttTimerEveryMinute,
+    ttTimerEveryMonth,
+    ttTimerEveryWeek,
+    ttTimerEveryYear,
+)
+
+
+def _wall_dt(trigger_at: float) -> datetime:
+    """Converts a Catalyst trigger_at timestamp back to local wall-clock datetime."""
+    return datetime.fromtimestamp(trigger_at + ttTime.wall_offset())
+
+
+# ==============================================================================
+# TEST 1: Exact Boundary (No Early Fire) & Stop/Restart Skips Missed Slots
+# ==============================================================================
+class BoundaryControlTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="BoundaryTonic")
+        self.hits = []
+        self.hit_count = 0
+
+    def ttse__on_start(self):
+        self.tmr = ttTimerEveryMinute(second=30, name="half_min")
+        # Probe fires 5 seconds BEFORE half_min is due (12:00:25 vs 12:00:30)
+        ttTimerSingleShot(seconds=25.0, name="probe_before")
+        self.log("Boundary tonic ready", markers=["BOUNDARY_READY"])
+
+    def ttse__on_tmr_probe_before(self, parcel: ttTimerParcel):
+        self.log("Before-expiry probe fired", markers=["BEFORE_OK"])
+
+    def ttse__on_tmr_half_min(self, parcel: ttTimerParcel):
+        self.hits.append(_wall_dt(parcel.trigger_at))
+        self.hit_count = len(self.hits)
+        self.log(f"Scheduled hit #{self.hit_count}", markers=[f"HIT_{self.hit_count}"])
+
+    def ttsc__stop_and_arm_probe(self):
+        self.tmr.stop()
+        # Probe fires 3 minutes later to prove 3 missed occurrences stay silent
+        ttTimerSingleShot(seconds=180.0, name="probe_stopped")
+        self.log("Timer stopped", markers=["STOPPED"])
+
+    def ttse__on_tmr_probe_stopped(self, parcel: ttTimerParcel):
+        self.log("Stopped-window probe fired", markers=["STILL_STOPPED"])
+
+    def ttsc__restart_timer(self):
+        self.tmr.restart()
+        self.log("Timer restarted", markers=["RESTARTED"])
+
+
+class BoundaryFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            # "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.ctrl = BoundaryControlTonic()
+
+
+def test_exact_boundary_no_early_fire_and_stop_restart_skip():
+    anchor_dt = datetime(2026, 6, 15, 12, 0, 0)
+    app = BoundaryFormula()
+    ttTime.set_virtual_epoch(anchor_dt.timestamp())
+
+    try:
+        scenario = (
+            app.distiller.create_scenario("Boundary & Stop/Restart Expiration")
+            # 1. Jump 25.5s to 12:00:25.5 -> probe_before fires, half_min must NOT have fired yet
+            .add_step("Ready -> Jump Before Expiry")
+                .expect(tonic="BoundaryTonic", on_log_marker="BOUNDARY_READY")
+                .on_match(fast_forward_sec=25.5)
+                .end_step()
+            # 2. Assert 0 hits before 12:00:30, then jump 6s past 12:00:30
+            .add_step("Verify No Early Fire -> Jump Past 12:00:30")
+                .expect(tonic="BoundaryTonic", on_log_marker="BEFORE_OK")
+                .on_match(
+                    dassert=("hit_count", 0),
+                    fast_forward_sec=6.0,
+                )
+                .end_step()
+            # 3. Hit #1 fires at 12:00:30 -> stop timer and arm 180s silence probe
+            .add_step("Verify Hit #1 -> Stop Timer")
+                .expect(tonic="BoundaryTonic", on_log_marker="HIT_1")
+                .on_match(
+                    dassert=("hit_count", 1),
+                    trigger_sparkle=("BoundaryTonic", "ttsc__stop_and_arm_probe", ()),
+                )
+                .end_step()
+            # 4. Jump 181s past 12:01:30, 12:02:30, and 12:03:30 while stopped
+            .add_step("Stopped -> Jump 3 Minutes")
+                .expect(tonic="BoundaryTonic", on_log_marker="STOPPED")
+                .on_match(fast_forward_sec=181.0)
+                .end_step()
+            # 5. Verify still only 1 hit -> restart timer
+            .add_step("Verify Silence While Stopped -> Restart")
+                .expect(tonic="BoundaryTonic", on_log_marker="STILL_STOPPED")
+                .on_match(
+                    dassert=("hit_count", 1),
+                    trigger_sparkle=("BoundaryTonic", "ttsc__restart_timer", ()),
+                )
+                .end_step()
+            # 6. Jump 60s to 12:04:32 -> must fire next future slot (12:04:30), not missed ones
+            .add_step("Restarted -> Jump To Next Slot")
+                .expect(tonic="BoundaryTonic", on_log_marker="RESTARTED")
+                .on_match(fast_forward_sec=60.0)
+                .end_step()
+            .add_step("Verify Hit #2 At Next Future Slot")
+                .expect(tonic="BoundaryTonic", on_log_marker="HIT_2")
+                .on_match(dassert=("hit_count", 2))
+                .end_step()
+        )
+
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+        assert app.ctrl.hits == [
+            datetime(2026, 6, 15, 12, 0, 30),
+            datetime(2026, 6, 15, 12, 4, 30),
+        ]
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+# ==============================================================================
+# TEST 2: Step-by-Step DST Spring-Forward (23h Day) & Fall-Back (25h Day)
+# ==============================================================================
+class DstWatcherTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="DstWatcher")
+        self.day_hits = []
+        self.week_hits = []
+
+    def ttse__on_start(self):
+        ttTimerEveryDay(hour=9, minute=0, second=0, name="daily_9am")
+        ttTimerEveryWeek(day="sunday", hour=9, minute=0, second=0, name="sunday_9am")
+        self.log("DST timers armed", markers=["DST_READY"])
+
+    def ttse__on_tmr_daily_9am(self, parcel: ttTimerParcel):
+        self.day_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("Daily 9am fired", markers=[f"DAY_{len(self.day_hits)}"])
+
+    def ttse__on_tmr_sunday_9am(self, parcel: ttTimerParcel):
+        self.week_hits.append(_wall_dt(parcel.trigger_at))
+        self.log("Sunday 9am fired", markers=[f"SUN_{len(self.week_hits)}"])
+
+
+class DstFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            # "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.watcher = DstWatcherTonic()
+
+
+def _run_dst_window(start_date: date):
+    """
+    Steps day-by-day across Saturday -> Sunday (DST transition) -> Monday.
+    Verifies exact 09:00:00 local wall-clock firing on all 3 days with zero drift.
+    """
+    sat = start_date
+    sun = start_date + timedelta(days=1)
+    mon = start_date + timedelta(days=2)
+
+    t0 = datetime(sat.year, sat.month, sat.day, 8, 59, 0).timestamp()
+    t1 = datetime(sat.year, sat.month, sat.day, 9, 1, 0).timestamp()
+    t2 = datetime(sun.year, sun.month, sun.day, 9, 1, 0).timestamp()
+    t3 = datetime(mon.year, mon.month, mon.day, 9, 1, 0).timestamp()
+
+    app = DstFormula()
+    ttTime.set_virtual_epoch(t0)
+
+    try:
+        scenario = (
+            app.distiller.create_scenario(f"DST Window {sun.isoformat()}")
+            .add_step("Start -> Saturday 09:01")
+                .expect(tonic="DstWatcher", on_log_marker="DST_READY")
+                .on_match(fast_forward_sec=t1 - t0)
+                .end_step()
+            .add_step("Saturday Fired -> Sunday 09:01 (Across DST)")
+                .expect(tonic="DstWatcher", on_log_marker="DAY_1")
+                .on_match(fast_forward_sec=t2 - t1)
+                .end_step()
+            .add_step("Sunday Fired -> Monday 09:01")
+                .expect(tonic="DstWatcher", on_log_marker="DAY_2")
+                .and_expect(tonic="DstWatcher", on_log_marker="SUN_1")
+                .on_match(fast_forward_sec=t3 - t2)
+                .end_step()
+            .add_step("Monday Fired")
+                .expect(tonic="DstWatcher", on_log_marker="DAY_3")
+                .end_step()
+        )
+
+        trace = scenario.execute(timeout_sec=2.0)
+        assert trace.result() is True
+
+        assert app.watcher.day_hits == [
+            datetime(sat.year, sat.month, sat.day, 9, 0, 0),
+            datetime(sun.year, sun.month, sun.day, 9, 0, 0),
+            datetime(mon.year, mon.month, mon.day, 9, 0, 0),
+        ]
+        assert app.watcher.week_hits == [
+            datetime(sun.year, sun.month, sun.day, 9, 0, 0),
+        ]
+    finally:
+        app.finish_distilling(reset_framework=True)
+
+
+def test_dst_spring_forward_and_fall_back_wall_clock_accuracy():
+    # Europe/Amsterdam 2026 DST dates: Sunday 2026-03-29 (23h) and Sunday 2026-10-25 (25h)
+    _run_dst_window(date(2026, 3, 28))
+    _run_dst_window(date(2026, 10, 24))
+
+
+# ==============================================================================
+# TEST 3: Full-Year Incremental Fast-Forward (365 Days, Zero Cumulative Drift)
+# ==============================================================================
+class FullYearTonic(ttTonic):
+    def __init__(self):
+        super().__init__(name="FullYear")
+        self.day_hits = []
+        self.week_hits = []
+        self.mid_month_hits = []
+        self.month_end_hits = []
+        self.year_hits = []
+
+    def ttse__on_start(self):
+        ttTimerEveryDay(hour=6, minute=0, second=0, name="daily_6am")
+        ttTimerEveryWeek(day="monday", hour=6, minute=0, second=0, name="monday_6am")
+        ttTimerEveryMonth(day=15, hour=6, minute=0, second=0, name="mid_month")
+        ttTimerEveryMonth(day=-1, hour=23, minute=59, second=0, name="month_end")
+        ttTimerEveryYear(month="july", day=1, hour=12, minute=0, second=0, name="mid_year")
+        self.log("Full year timers armed", markers=["YEAR_READY"])
+
+    def ttse__on_tmr_daily_6am(self, parcel: ttTimerParcel):
+        self.day_hits.append(_wall_dt(parcel.trigger_at))
+
+    def ttse__on_tmr_monday_6am(self, parcel: ttTimerParcel):
+        self.week_hits.append(_wall_dt(parcel.trigger_at))
+
+    def ttse__on_tmr_mid_month(self, parcel: ttTimerParcel):
+        self.mid_month_hits.append(_wall_dt(parcel.trigger_at))
+
+    def ttse__on_tmr_month_end(self, parcel: ttTimerParcel):
+        self.month_end_hits.append(_wall_dt(parcel.trigger_at))
+        self.log(
+            f"Month {len(self.month_end_hits)} ended",
+            markers=[f"MEND_{len(self.month_end_hits)}"],
+        )
+
+    def ttse__on_tmr_mid_year(self, parcel: ttTimerParcel):
+        self.year_hits.append(_wall_dt(parcel.trigger_at))
+
+
+class FullYearFormula(ttFormula):
+    def creating_formula(self):
+        return {
+            "tasktonic/distiller": "testing",
+            "tasktonic/distiller/real_time": False,
+            # "tasktonic/distiller/output": "none",
+        }
+
+    def creating_starting_tonics(self):
+        self.yr = FullYearTonic()
+
+
+def test_full_year_incremental_fast_forward_zero_drift():
+    """
+    Steps incrementally through all 12 months of 2026 (365 days across both DST changes).
+    Verifies exact trigger counts and timestamps with zero cumulative drift.
+    """
+    year = 2026
+    prev_ts = datetime(year, 1, 1, 0, 0, 0).timestamp()
+    app = FullYearFormula()
+    ttTime.set_virtual_epoch(prev_ts)
+
+    try:
+        scenario = app.distiller.create_scenario("Full Year 2026 Incremental Expiration")
+
+        for month in range(1, 13):
+            last_day = cal.monthrange(year, month)[1]
+            target_ts = datetime(year, month, last_day, 23, 59, 30).timestamp()
+            delta_sec = target_ts - prev_ts
+            prev_ts = target_ts
+
+            prev_marker = "YEAR_READY" if month == 1 else f"MEND_{month - 1}"
+            scenario.add_step(f"Advance Through Month {month:02d}").expect(
+                tonic="FullYear",
+                on_log_marker=prev_marker,
+            ).on_match(
+                fast_forward_sec=delta_sec,
+            ).end_step()
+
+        scenario.add_step("Verify Final Month 12 End").expect(
+            tonic="FullYear",
+            on_log_marker="MEND_12",
+        ).end_step()
+
+        trace = scenario.execute(timeout_sec=4.0)
+        assert trace.result() is True
+
+        # 365 exact daily hits at 06:00:00 (Jan 1 .. Dec 31)
+        expected_days = [
+            datetime(year, 1, 1, 6, 0, 0) + timedelta(days=offset)
+            for offset in range(365)
+        ]
+        assert app.yr.day_hits == expected_days
+
+        # 52 Mondays in 2026 (Jan 5 .. Dec 28) all at 06:00:00
+        expected_mondays = [dt for dt in expected_days if dt.weekday() == 0]
+        assert len(expected_mondays) == 52
+        assert app.yr.week_hits == expected_mondays
+
+        # 12 mid-month hits on the 15th at 06:00:00
+        assert app.yr.mid_month_hits == [
+            datetime(year, m, 15, 6, 0, 0) for m in range(1, 13)
+        ]
+
+        # 12 month-end hits on exact last calendar day at 23:59:00
+        assert app.yr.month_end_hits == [
+            datetime(year, m, cal.monthrange(year, m)[1], 23, 59, 0)
+            for m in range(1, 13)
+        ]
+
+        # 1 yearly hit on July 1 at 12:00:00
+        assert app.yr.year_hits == [datetime(year, 7, 1, 12, 0, 0)]
+    finally:
+        app.finish_distilling(reset_framework=True)
+```
+
+## `File: testing/test_ttConnect/test_end-to-end.py`
+```python
+# =================================================================================================
+# Test 4: End-to-End Network Stack Test (test_end-to-end.py)
+# =================================================================================================
+import socket
+from TaskTonic import ttTonic
+from TaskTonic.ttTonicStore import ttDistillerFormula
+from TaskTonic.ttTonicStore.ttConnect.ttTcpServer import ttTcpServer
+from TaskTonic.ttTonicStore.ttConnect.ttHttpClient import ttHttpGet, ttHttpPost
+
+
+def get_free_port():
+    """
+    Dynamically allocates a free port from the OS to prevent 'Address in use' CI/CD errors.
+    Binds strictly to localhost to match the E2E setup.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+class E2EServer(ttTcpServer):
+    def __init__(self, port, **kwargs):
+        super().__init__(host='127.0.0.1', port=port, parser='http', **kwargs)
+
+        self._simple_path_router = {
+            'GET': {'/api/data': 'ttse__on_http_get_data'},
+            'POST': {'/api/data': 'ttse__on_http_post_data'}
+        }
+
+        self.get_hit = 0
+        self.post_hit = 0
+        self.post_data = b""
+
+    def ttse__on_http_get_data(self, session, path, headers):
+        self.get_hit += 1
+        session.ttsc__send(b"Hello GET")
+
+    def ttse__on_http_post_data(self, session, path, headers, data):
+        self.post_hit += 1
+        self.post_data = data
+        session.ttsc__send(b"Hello POST")
+
+
+class E2EClient(ttTonic):
+    def __init__(self, port, **kwargs):
+        super().__init__(**kwargs)
+        self.port = port
+        self.get_result = None
+        self.post_result = None
+        self.active_client = None
+
+    def ttsc__start_get(self):
+        self.active_client = ttHttpGet(
+            host='127.0.0.1',
+            port=self.port,
+            path='/api/data',
+            name='get_test'
+        )
+
+    def ttse__on_get_test_result(self, client, result, status, data):
+        self.get_result = data
+
+    def ttsc__start_post(self):
+        self.active_client = ttHttpPost(
+            host='127.0.0.1',
+            port=self.port,
+            path='/api/data',
+            payload='{"key": "value"}',
+            name='post_test'
+        )
+
+    def ttse__on_post_test_result(self, client, result, status, data):
+        self.post_result = data
+
+
+class E2ETestFormula(ttDistillerFormula):
+    def __init__(self):
+        self.test_port = get_free_port()
+        super().__init__()
+
+    def creating_formula(self):
+        return (
+            ('tasktonic/log/to', 'off'),
+        )
+
+    def creating_starting_tonics(self):
+        self.server = E2EServer(port=self.test_port, name="TestServer")
+        self.client = E2EClient(port=self.test_port, name="TestClient")
+
+
+def test_end_to_end_http_communication():
+    """
+    Tests the complete L0 to L4 stack by spinning up a real server and client
+    in the same Distiller environment.
+    """
+    app = E2ETestFormula()
+    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
+
+    # Allow the server a fraction of a second to bind its listener socket
+    dist.sparkle(timeout=0.5)
+
+    # ==========================================
+    # PHASE 1: HTTP GET E2E
+    # ==========================================
+    app.client.ttsc__start_get()
+
+    # Timeout increased to 5.0s to allow for real OS TCP handshakes and potential retries
+    contract_get = {
+        'timeout': 5.0,
+        'tonics': {
+            'TestClient': {
+                'probes': ['get_result'],
+                'stop_on_probe': {'get_result': b"Hello GET"}
+            }
+        }
+    }
+
+    dist.sparkle(contract=contract_get)
+
+    assert app.server.get_hit == 1
+    assert app.client.get_result == b"Hello GET"
+    print("E2E HTTP GET flow passed.")
+
+    # ==========================================
+    # PHASE 2: HTTP POST E2E
+    # ==========================================
+    app.client.ttsc__start_post()
+
+    contract_post = {
+        'timeout': 5.0,
+        'tonics': {
+            'TestClient': {
+                'probes': ['post_result'],
+                'stop_on_probe': {'post_result': b"Hello POST"}
+            }
+        }
+    }
+
+    dist.sparkle(contract=contract_post)
+
+    assert app.server.post_hit == 1
+    assert app.server.post_data == b'{"key": "value"}'
+    assert app.client.post_result == b"Hello POST"
+    print("E2E HTTP POST flow passed.")
+
+    dist.teardown_test_environment()
+
+
+if __name__ == "__main__":
+    test_end_to_end_http_communication()
 
 ```
 
-## `File: testing\test_ttNetworking_ttSelectorService.py`
+## `File: testing/test_ttConnect/test_http_L2_L3_integration.py`
 ```python
-import socket
-from TaskTonic import ttTonic, ttFormula
-from TaskTonic.ttTonicStore import ttDistiller
-from TaskTonic.ttTonicStore.ttNetworking import SelectorService
+# =================================================================================================
+# Test 1: L1-L4 Integration Test (test_http_L2_L3_integration.py)
+# =================================================================================================
+from unittest.mock import patch
+from TaskTonic import ttTonic
+from TaskTonic.ttTonicStore import ttDistillerFormula
+from TaskTonic.ttTonicStore.ttConnect.ttL3HttpProtocol import ttL3HttpProtocol
 
 
-class DummySocketTonic(ttTonic):
-    """
-    A simple Tonic to test if the SelectorService can register sockets
-    without crashing or causing infinite loops.
-    """
+class MockL1Socket(ttTonic):
+    def __init__(self, connection=None, **kwargs):
+        super().__init__(**kwargs)
+        self.connection = connection
+        self.sent_bytes = bytearray()
+
+    def simulate_incoming_network_data(self, raw_bytes):
+        if self.base is not None:
+            if hasattr(self.base, 'ttse__on_socket_data'):
+                self.base.ttse__on_socket_data(raw_bytes)
+
+    def ttsc__send(self, data):
+        self.sent_bytes.extend(data)
+
+
+class L4IntegrationServer(ttTonic):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.response_count = 0
+        self.post_count = 0
+        self.post_body = b""
+
+        conn_config = {
+            'role': 'server',
+            'transport': 'tcp',
+            'parser': 'http',
+            'host': 'localhost',
+            'port': 8080
+        }
+
+        self.l3_protocol = ttL3HttpProtocol(connection=conn_config, name="Integration_L3")
+        self.l3_protocol.socket_timeout = (0.5, 0.5)
+
+    def ttse__on_http_req(self, method, path, headers, body):
+        if method == 'GET':
+            self.response_count += 1
+            self.l3_protocol.ttsc_http__send(b"Integration Hello")
+
+        if method == 'POST':
+            self.post_count += 1
+            self.post_body = body
+            self.l3_protocol.ttsc_http__send(b"Post Received")
+
+    def ttse__ws_connected(self, path):
+        pass
+
+    def ttse__ws_disconnected(self, path):
+        pass
+
+    def ttse__ws_rcv_data(self, path, data):
+        pass
+
+
+class IntegrationTestFormula(ttDistillerFormula):
+    def __init__(self):
+        super().__init__()
+
+    def creating_formula(self):
+        return (
+            ('tasktonic/log/to', 'off'),
+        )
+
+    def creating_starting_tonics(self):
+        self.l4_server = L4IntegrationServer(name="L4Server")
+
+
+@patch('TaskTonic.ttTonicStore.ttConnect.ttL2HttpParser.ttL1TcpSocketHandler', new=MockL1Socket)
+def test_l2_l3_integration_http_get_flow():
+    app = IntegrationTestFormula()
+    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
+
+    l2_parser = app.l4_server.l3_protocol.parser
+    l1_socket = l2_parser.socket
+
+    raw_http_request = b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    l1_socket.simulate_incoming_network_data(raw_http_request)
+
+    contract_get = {
+        'timeout': 1.0,
+        'tonics': {
+            'L4Server': {
+                'probes': ['response_count'],
+                'stop_on_probe': {'response_count': 1}
+            }
+        }
+    }
+
+    dist.sparkle(contract=contract_get)
+
+    assert app.l4_server.response_count == 1
+    print("Integration HTTP GET flow passed.")
+    dist.teardown_test_environment()
+
+
+@patch('TaskTonic.ttTonicStore.ttConnect.ttL2HttpParser.ttL1TcpSocketHandler', new=MockL1Socket)
+def test_l2_l3_integration_http_post_flow():
+    app = IntegrationTestFormula()
+    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
+
+    l2_parser = app.l4_server.l3_protocol.parser
+    l1_socket = l2_parser.socket
+
+    payload = b'{"user": "test"}'
+    length = len(payload)
+
+    raw_http_request = (
+                           f"POST /api/data HTTP/1.1\r\n"
+                           f"Host: localhost\r\n"
+                           f"Content-Length: {length}\r\n\r\n"
+                       ).encode('utf-8') + payload
+
+    l1_socket.simulate_incoming_network_data(raw_http_request)
+
+    contract_post = {
+        'timeout': 1.0,
+        'tonics': {
+            'L4Server': {
+                'probes': ['post_count'],
+                'stop_on_probe': {'post_count': 1}
+            }
+        }
+    }
+
+    dist.sparkle(contract=contract_post)
+
+    assert app.l4_server.post_count == 1
+    assert app.l4_server.post_body == payload
+    print("Integration HTTP POST flow passed.")
+    dist.teardown_test_environment()
+
+
+if __name__ == "__main__":
+    test_l2_l3_integration_http_get_flow()
+    test_l2_l3_integration_http_post_flow()
+```
+
+## `File: testing/test_ttConnect/test_ttHttpClient.py`
+```python
+# =================================================================================================
+# Test 6: L4 HTTP Client API Test (test_ttHttpClient.py)
+# =================================================================================================
+from unittest.mock import patch
+from TaskTonic import ttTonic
+from TaskTonic.ttTonicStore import ttDistillerFormula
+from TaskTonic.ttTonicStore.ttConnect.ttHttpClient import ttHttpGet
+
+
+class MockL3ClientProtocol(ttTonic):
+    """Mocks the L3 protocol to isolate the user-facing L4 HTTP clients."""
+
+    def __init__(self, connection=None, **kwargs):
+        super().__init__(**kwargs)
+        self.connection = connection
+        self.get_requests = []
+
+    def ttsc__send_get_request(self, path, extra_headers=None):
+        self.get_requests.append(path)
+        # Directly simulate a successful HTTP 200 response back to the L4 Client
+        self.base.ttse__on_http_response(200, {}, b"Mock Data")
+
+
+class MockCallerApp(ttTonic):
+    """Simulates a user application starting an HTTP GET request."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.dummy_sock = None
-        self.selector = None
-
-    def _tt_post_init_action(self):
-        from TaskTonic import ttLedger
-        ledger = ttLedger()
-
-        self.selector = ledger.get_service_by_name('selector_handling_service')
-        if not self.selector:
-            self.selector = SelectorService()
-
-        super()._tt_post_init_action()
+        self.result_status = 0
+        self.result_data = None
+        self.client = None
 
     def ttse__on_start(self):
-        self.dummy_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.dummy_sock.setblocking(False)
-
-        self.selector.register(
-            sock=self.dummy_sock,
-            context=self,
-            rd_sparkle=self.ttse__on_dummy_data,
-            wr_sparkle=self.ttse__on_dummy_data
+        # By instantiating ttHttpGet inside a sparkle of this tonic,
+        # TaskTonic automatically assigns MockCallerApp as its base.
+        self.client = ttHttpGet(
+            host="localhost",
+            port=80,
+            path="/test",
+            name="http_get_client"
         )
 
-
-    def ttse__on_dummy_data(self, data=None):
-        pass
-
-    def ttse__on_finished(self):
-        if self.dummy_sock and self.selector:
-            self.selector.unregister(sock=self.dummy_sock)
-            self.dummy_sock.close()
+    def ttse__on_http_get_client_result(self, client, result, status, data):
+        self.result_status = status
+        self.result_data = data
 
 
-class EngineTestFormula(ttFormula):
+class HttpClientTestFormula(ttDistillerFormula):
+    def __init__(self):
+        super().__init__()
+
     def creating_formula(self):
         return (
             ('tasktonic/log/to', 'off'),
-            ('tasktonic/log/default', 'stealth')
         )
 
-    def creating_main_catalyst(self):
-        ttDistiller(name='tt_main_catalyst')
-
     def creating_starting_tonics(self):
-        self.dummy = DummySocketTonic(name="DummyTonic")
+        self.caller = MockCallerApp(name="Caller")
 
 
-def test_selector_service_registration():
-    """
-    Validates that the base OS-level engine boots up and accepts socket registrations.
-    """
-    app = EngineTestFormula()
+@patch('TaskTonic.ttTonicStore.ttConnect.ttHttpClient.ttL3HttpClientProtocol', new=MockL3ClientProtocol)
+def test_http_get_client_api_routing():
+    app = HttpClientTestFormula()
     dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
 
-    dist.start_sparkling()
+    # Process the queue so the client gets instantiated inside ttse__on_start
+    dist.sparkle(timeout=0.2)
+
+    # Trigger the connection success to mimic L1/L3 behavior
+    app.caller.client.ttse__on_connected()
 
     contract = {
         'timeout': 2.0,
-        'stop_match_count': 1,
         'tonics': {
-            'DummyTonic': {
-                'till_sparkle_in': ['ttse__on_start']
+            'Caller': {
+                'probes': ['result_status'],
+                'stop_on_probe': {'result_status': 200}
             }
         }
     }
 
-    try:
-        trace = dist.sparkle(contract=contract)
-        assert 'contract_met' in trace['stop_condition']
-    finally:
-        dist.finish_distiller()
+    dist.sparkle(contract=contract)
 
-```
-
-## `File: testing\test_ttNetworking_ttTcpSockets.py`
-```python
-import socket
-from TaskTonic import ttTonic, ttFormula
-from TaskTonic.ttTonicStore import ttDistiller
-from TaskTonic.ttTonicStore.ttNetworking import TcpDictSocketHandler
-
-
-def get_free_port():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(('localhost', 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
-class TcpMockServer(ttTonic):
-    def __init__(self, port, **kwargs):
-        super().__init__(**kwargs)
-        self.port = port
-        self.received_data = []
-        self.client_connected = False
-
-    def ttse__on_start(self):
-        self.net = TcpDictSocketHandler(as_server=True, host='127.0.0.1', port=self.port)
-        self.to_state('waiting')
-
-    def ttse__on_socket_connected(self, addr):
-        self.client_connected = True
-        self.to_state('connected')
-
-    def ttse__on_socket_data(self, data):
-        self.received_data.append(data)
-        data['echo'] = True
-        self.net.ttsc__send_data(data)
-
-
-class TcpMockClient(ttTonic):
-    def __init__(self, port, **kwargs):
-        super().__init__(**kwargs)
-        self.port = port
-        self.received_data = []
-
-    def ttse__on_start(self):
-        self.net = TcpDictSocketHandler(as_client=True, host='127.0.0.1', port=self.port)
-        self.to_state('connecting')
-
-    def ttse__on_socket_connected(self, addr):
-        self.to_state('connected')
-
-    def ttsc_connected__send_test(self, payload):
-        self.net.ttsc__send_data(payload)
-
-    def ttse__on_socket_data(self, data):
-        self.received_data.append(data)
-
-
-class TcpTestFormula(ttFormula):
-    def __init__(self, port):
-        self.port = port
-        super().__init__()
-
-    def creating_formula(self):
-        return (
-            ('tasktonic/log/to', 'off'),
-        )
-
-    def creating_main_catalyst(self):
-        self.distiller = ttDistiller(name='tt_main_catalyst')
-
-    def creating_starting_tonics(self):
-        self.server = TcpMockServer(port=self.port, name="ServerTonic")
-        self.client = TcpMockClient(port=self.port, name="ClientTonic")
-
-
-def test_tcp_socket_flow():
-    """Tests the connection, transmission, and teardown of a TCP stream."""
-    port = get_free_port()
-    app = TcpTestFormula(port)
-    dist = app.distiller
-
-    # 1. Wait for connection
-    connect_contract = {
-        'timeout': 3.0,
-        'stop_match_count': 'all',
-        'tonics': {
-            'ClientTonic': {
-                'till_state_in': ['connected']
-            },
-            'ServerTonic': {
-                'probes': ['client_connected'],
-                'stop_on_probe': {'client_connected': True}
-            }
-        }
-    }
-
-    dist.sparkle(contract=connect_contract)
-
-    assert app.client.get_current_state_name() == 'connected'
-    assert app.server.client_connected is True
-
-    # 2. Send and receive data
-    app.client.ttsc_connected__send_test({"msg": "Hello"})
-
-    echo_contract = {
-        'timeout': 3.0,
-        'stop_match_count': 1,
-        'tonics': {
-            'ClientTonic': {
-                'till_sparkle_in': ['ttse__on_socket_data']
-            }
-        }
-    }
-
-    dist.sparkle(contract=echo_contract)
-
-    assert len(app.server.received_data) == 1
-    assert app.server.received_data[0]["msg"] == "Hello"
-    assert app.client.received_data[0]["echo"] is True
+    assert app.caller.result_status == 200
+    assert app.caller.result_data == b"Mock Data"
 
     dist.teardown_test_environment()
 
+
+if __name__ == "__main__":
+    test_http_get_client_api_routing()
+    
 ```
 
-## `File: testing\test_ttNetworking_ttUdpSockets.py`
-```python
-import socket
-from TaskTonic import ttTonic, ttFormula
-from TaskTonic.ttTonicStore import ttDistiller
-from TaskTonic.ttTonicStore.ttNetworking import UdpDictSocketHandler
-
-
-def get_free_port():
-    """Finds a free port to prevent 'Address already in use' errors."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(('localhost', 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
-class UdpEchoServer(ttTonic):
-    def __init__(self, port, **kwargs):
-        super().__init__(**kwargs)
-        self.port = port
-        self.received_data = None
-
-    def ttse__on_start(self):
-        self.udp = UdpDictSocketHandler(host='127.0.0.1', port=self.port, as_server=True)
-
-    def ttse__on_udp_data(self, data, addr):
-        self.received_data = data
-        data['echo'] = True
-        self.udp.ttsc__send_data(data, addr)
-
-
-class UdpPingClient(ttTonic):
-    def __init__(self, target_port, **kwargs):
-        super().__init__(**kwargs)
-        self.target_port = target_port
-        self.received_reply = None
-
-    def ttse__on_start(self):
-        self.udp = UdpDictSocketHandler(as_server=False)
-        self.to_state('sending')
-
-    def ttse_sending__on_enter(self):
-        payload = {"action": "ping"}
-        self.udp.ttsc__send_data(payload, ('127.0.0.1', self.target_port))
-
-    def ttse__on_udp_data(self, data, addr):
-        self.received_reply = data
-
-
-class UdpTestFormula(ttFormula):
-    def __init__(self, port):
-        self.port = port
-        super().__init__()
-
-    def creating_formula(self):
-        return (
-            ('tasktonic/log/to', 'off'),
-        )
-
-    def creating_main_catalyst(self):
-        self.distiller = ttDistiller(name='tt_main_catalyst')
-
-    def creating_starting_tonics(self):
-        self.server = UdpEchoServer(port=self.port, name="Server")
-        self.client = UdpPingClient(target_port=self.port, name="Client")
-
-
-def test_udp_ping_pong():
-    """Tests if a UDP client can successfully ping a server and receive an echo."""
-    port = get_free_port()
-    app = UdpTestFormula(port)
-    dist = app.distiller
-
-    contract = {
-        'timeout': 2.0,
-        'stop_match_count': 1,
-        'tonics': {
-            'Client': {
-                'till_sparkle_in': ['ttse__on_udp_data']
-            }
-        }
-    }
-
-    trace = dist.sparkle(contract=contract)
-
-    assert 'contract_met' in trace['stop_condition']
-    assert app.server.received_data['action'] == 'ping'
-    assert app.client.received_reply['echo'] is True
-
-    dist.teardown_test_environment()
-
-```
-
-## `File: testing\test_ttNetworking_ttHttpSockets.py`
-```python
-import socket
-from TaskTonic import ttTonic, ttFormula
-from TaskTonic.ttTonicStore import ttDistiller
-from TaskTonic.ttTonicStore.ttNetworking import HttpServerHandler, HttpClientHandler
-
-
-def get_free_port():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(('localhost', 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
-class WebhookServerTonic(ttTonic):
-    def __init__(self, port, **kwargs):
-        super().__init__(**kwargs)
-        self.port = port
-        self.received_webhook = None
-
-    def ttse__on_start(self):
-        self.server = HttpServerHandler(port=self.port)
-
-    def ttse__on_socket_data(self, request_data):
-        self.received_webhook = request_data
-
-
-class WebhookClientTonic(ttTonic):
-    def __init__(self, port, **kwargs):
-        super().__init__(**kwargs)
-        self.port = port
-        self.received_response = None
-
-    def ttse__on_start(self):
-        self.client = HttpClientHandler(host='127.0.0.1', port=self.port)
-        # self.to_state('connecting')
-
-    def ttse__on_socket_connected(self, addr):
-        # Fire the HTTP GET request as soon as the TCP connection is established
-        self.client.ttsc_connected__get(path="/test_webhook")
-
-    def ttse__on_socket_data(self, response_data):
-        self.received_response = response_data
-
-
-class HttpTestFormula(ttFormula):
-    def __init__(self, port):
-        self.port = port
-        super().__init__()
-
-    def creating_formula(self):
-        return (
-            ('tasktonic/log/to', 'off'),
-        )
-
-    def creating_main_catalyst(self):
-        self.distiller = ttDistiller(name='tt_main_catalyst')
-
-    def creating_starting_tonics(self):
-        self.server = WebhookServerTonic(port=self.port, name="Server")
-        self.client = WebhookClientTonic(port=self.port, name="Client")
-
-
-def test_http_webhook_flow():
-    """Tests if the HTTP Server can receive a GET request and send a 200 OK back."""
-    port = get_free_port()
-    app = HttpTestFormula(port)
-    dist = app.distiller
-
-    # Wait until BOTH tonics have received their data
-    contract = {
-        'timeout': 3.0,
-        'stop_match_count': 'all',
-        'tonics': {
-            # 'Server': {
-            #     'till_sparkle_in': ['ttse__on_socket_data']
-            # },
-            'Client': {
-                'till_sparkle_in': ['ttse__on_socket_data']
-            }
-        }
-    }
-
-    trace = dist.sparkle(contract=contract)
-
-    assert 'contract_met' in trace['stop_condition']
-    assert app.server.received_webhook['url'] == '/test_webhook'
-    assert '200 OK' in app.client.received_response['body']
-
-    dist.teardown_test_environment()
-
-```
-
-## `File: testing\test_ttConnect\test_ttL2HttpParser.py`
+## `File: testing/test_ttConnect/test_ttL2HttpParser.py`
 ```python
 # =================================================================================================
 # Test 2: L2 Parser Test (test_ttL2HttpParser.py)
@@ -2333,10 +5677,147 @@ if __name__ == "__main__":
     test_ws_ping_frame()
     test_ws_close_frame()
 
-
 ```
 
-## `File: testing\test_ttConnect\test_ttL3HttpProtocol.py`
+## `File: testing/test_ttConnect/test_ttL3HttpClientProtocol.py`
+```python
+# =================================================================================================
+# Test 5: L3 HTTP Client Protocol Test (test_ttL3HttpClientProtocol.py)
+# =================================================================================================
+from unittest.mock import patch
+from TaskTonic import ttTonic
+from TaskTonic.ttTonicStore import ttDistillerFormula
+from TaskTonic.ttTonicStore.ttConnect.ttL3HttpClientProtocol import ttL3HttpClientProtocol
+
+
+class MockL2ClientParser(ttTonic):
+    """Mocks the L2 parser to isolate the L3 HTTP Client Protocol."""
+
+    def __init__(self, connection=None, **kwargs):
+        super().__init__(**kwargs)
+        self.connection = connection
+        self.sent_data = []
+
+    def ttsc__send(self, data):
+        self.sent_data.append(data)
+
+    def ttsc__simulate_response(self, status, headers, body):
+        self.base.ttse__on_l2_http_response(status, headers, body)
+
+
+class L4MockClientApp(ttTonic):
+    """Acts as the L4 user API injecting requests into L3."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.response_status = 0
+        self.response_body = b""
+
+        conn = {
+            'role': 'client',
+            'transport': 'tcp',
+            'parser': 'http',
+            'host': 'localhost',
+            'port': 80
+        }
+        self.dut = ttL3HttpClientProtocol(connection=conn, name="DUT_L3_Client")
+
+    def ttse__on_http_response(self, status, headers, body):
+        self.response_status = status
+        self.response_body = body
+
+
+class HttpClientProtocolTestFormula(ttDistillerFormula):
+    def __init__(self):
+        super().__init__()
+
+    def creating_formula(self):
+        return (
+            ('tasktonic/log/to', 'off'),
+        )
+
+    def creating_starting_tonics(self):
+        self.l4_client = L4MockClientApp(name="L4Client")
+
+
+@patch('TaskTonic.ttTonicStore.ttConnect.ttL3HttpClientProtocol.ttL2HttpParser', new=MockL2ClientParser)
+def test_l3_client_protocol_get_formatting():
+    app = HttpClientProtocolTestFormula()
+    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
+
+    parser = app.l4_client.dut.parser
+
+    # 1. Trigger the DUT to format and send a GET request
+    app.l4_client.dut.ttsc__send_get_request(path="/api/test")
+
+    # 2. Simulate the parser receiving a valid HTTP 200 response
+    parser.ttsc__simulate_response(200, {}, b"Success")
+
+    contract = {
+        'timeout': 1.0,
+        'tonics': {
+            'L4Client': {
+                'probes': ['response_status'],
+                'stop_on_probe': {'response_status': 200}
+            }
+        }
+    }
+
+    dist.sparkle(contract=contract)
+
+    # Verify L4 received the correct data
+    assert app.l4_client.response_status == 200
+    assert app.l4_client.response_body == b"Success"
+
+    # Verify L3 correctly formatted the HTTP string for L2
+    assert len(parser.sent_data) > 0
+    assert b"GET /api/test HTTP/1.1\r\n" in parser.sent_data[0]
+    assert b"Host: localhost\r\n" in parser.sent_data[0]
+
+    dist.teardown_test_environment()
+
+
+@patch('TaskTonic.ttTonicStore.ttConnect.ttL3HttpClientProtocol.ttL2HttpParser', new=MockL2ClientParser)
+def test_l3_client_protocol_post_formatting():
+    app = HttpClientProtocolTestFormula()
+    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
+
+    parser = app.l4_client.dut.parser
+
+    app.l4_client.dut.ttsc__send_post_request(path="/api/submit", payload='{"id": 1}')
+
+    parser.ttsc__simulate_response(201, {}, b"Created")
+
+    contract = {
+        'timeout': 1.0,
+        'tonics': {
+            'L4Client': {
+                'probes': ['response_status'],
+                'stop_on_probe': {'response_status': 201}
+            }
+        }
+    }
+
+    dist.sparkle(contract=contract)
+
+    assert app.l4_client.response_status == 201
+
+    # Verify POST specific headers were generated correctly
+    sent_request = parser.sent_data[0]
+    assert b"POST /api/submit HTTP/1.1\r\n" in sent_request
+    assert b"Content-Length: 9\r\n" in sent_request
+    assert b'{"id": 1}' in sent_request
+
+    dist.teardown_test_environment()
+
+
+if __name__ == "__main__":
+    test_l3_client_protocol_get_formatting()
+    test_l3_client_protocol_post_formatting()
+    
+```
+
+## `File: testing/test_ttConnect/test_ttL3HttpProtocol.py`
 ```python
 # =================================================================================================
 # Test 3: L3 Protocol Architecture Test (test_ttL3HttpProtocol.py)
@@ -2517,544 +5998,6 @@ def test_http_error_generation():
 if __name__ == "__main__":
     test_l3_http_protocol_architectural()
     test_http_error_generation()
-    
-```
-
-## `File: testing\test_ttConnect\test_http_L2_L3_integration.py`
-```python
-# =================================================================================================
-# Test 1: L1-L4 Integration Test (test_http_L2_L3_integration.py)
-# =================================================================================================
-from unittest.mock import patch
-from TaskTonic import ttTonic
-from TaskTonic.ttTonicStore import ttDistillerFormula
-from TaskTonic.ttTonicStore.ttConnect.ttL3HttpProtocol import ttL3HttpProtocol
-
-
-class MockL1Socket(ttTonic):
-    def __init__(self, connection=None, **kwargs):
-        super().__init__(**kwargs)
-        self.connection = connection
-        self.sent_bytes = bytearray()
-
-    def simulate_incoming_network_data(self, raw_bytes):
-        if self.base is not None:
-            if hasattr(self.base, 'ttse__on_socket_data'):
-                self.base.ttse__on_socket_data(raw_bytes)
-
-    def ttsc__send(self, data):
-        self.sent_bytes.extend(data)
-
-
-class L4IntegrationServer(ttTonic):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.response_count = 0
-        self.post_count = 0
-        self.post_body = b""
-
-        conn_config = {
-            'role': 'server',
-            'transport': 'tcp',
-            'parser': 'http',
-            'host': 'localhost',
-            'port': 8080
-        }
-
-        self.l3_protocol = ttL3HttpProtocol(connection=conn_config, name="Integration_L3")
-        self.l3_protocol.socket_timeout = (0.5, 0.5)
-
-    def ttse__on_http_req(self, method, path, headers, body):
-        if method == 'GET':
-            self.response_count += 1
-            self.l3_protocol.ttsc_http__send(b"Integration Hello")
-
-        if method == 'POST':
-            self.post_count += 1
-            self.post_body = body
-            self.l3_protocol.ttsc_http__send(b"Post Received")
-
-    def ttse__ws_connected(self, path):
-        pass
-
-    def ttse__ws_disconnected(self, path):
-        pass
-
-    def ttse__ws_rcv_data(self, path, data):
-        pass
-
-
-class IntegrationTestFormula(ttDistillerFormula):
-    def __init__(self):
-        super().__init__()
-
-    def creating_formula(self):
-        return (
-            ('tasktonic/log/to', 'off'),
-        )
-
-    def creating_starting_tonics(self):
-        self.l4_server = L4IntegrationServer(name="L4Server")
-
-
-@patch('TaskTonic.ttTonicStore.ttConnect.ttL2HttpParser.ttL1TcpSocketHandler', new=MockL1Socket)
-def test_l2_l3_integration_http_get_flow():
-    app = IntegrationTestFormula()
-    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
-
-    l2_parser = app.l4_server.l3_protocol.parser
-    l1_socket = l2_parser.socket
-
-    raw_http_request = b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
-    l1_socket.simulate_incoming_network_data(raw_http_request)
-
-    contract_get = {
-        'timeout': 1.0,
-        'tonics': {
-            'L4Server': {
-                'probes': ['response_count'],
-                'stop_on_probe': {'response_count': 1}
-            }
-        }
-    }
-
-    dist.sparkle(contract=contract_get)
-
-    assert app.l4_server.response_count == 1
-    print("Integration HTTP GET flow passed.")
-    dist.teardown_test_environment()
-
-
-@patch('TaskTonic.ttTonicStore.ttConnect.ttL2HttpParser.ttL1TcpSocketHandler', new=MockL1Socket)
-def test_l2_l3_integration_http_post_flow():
-    app = IntegrationTestFormula()
-    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
-
-    l2_parser = app.l4_server.l3_protocol.parser
-    l1_socket = l2_parser.socket
-
-    payload = b'{"user": "test"}'
-    length = len(payload)
-
-    raw_http_request = (
-                           f"POST /api/data HTTP/1.1\r\n"
-                           f"Host: localhost\r\n"
-                           f"Content-Length: {length}\r\n\r\n"
-                       ).encode('utf-8') + payload
-
-    l1_socket.simulate_incoming_network_data(raw_http_request)
-
-    contract_post = {
-        'timeout': 1.0,
-        'tonics': {
-            'L4Server': {
-                'probes': ['post_count'],
-                'stop_on_probe': {'post_count': 1}
-            }
-        }
-    }
-
-    dist.sparkle(contract=contract_post)
-
-    assert app.l4_server.post_count == 1
-    assert app.l4_server.post_body == payload
-    print("Integration HTTP POST flow passed.")
-    dist.teardown_test_environment()
-
-
-if __name__ == "__main__":
-    test_l2_l3_integration_http_get_flow()
-    test_l2_l3_integration_http_post_flow()
-
-```
-
-## `File: testing\test_ttConnect\test_end-to-end.py`
-```python
-# =================================================================================================
-# Test 4: End-to-End Network Stack Test (test_end-to-end.py)
-# =================================================================================================
-import socket
-from TaskTonic import ttTonic
-from TaskTonic.ttTonicStore import ttDistillerFormula
-from TaskTonic.ttTonicStore.ttConnect.ttTcpServer import ttTcpServer
-from TaskTonic.ttTonicStore.ttConnect.ttHttpClient import ttHttpGet, ttHttpPost
-
-
-def get_free_port():
-    """
-    Dynamically allocates a free port from the OS to prevent 'Address in use' CI/CD errors.
-    Binds strictly to localhost to match the E2E setup.
-    """
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
-class E2EServer(ttTcpServer):
-    def __init__(self, port, **kwargs):
-        super().__init__(host='127.0.0.1', port=port, parser='http', **kwargs)
-
-        self._simple_path_router = {
-            'GET': {'/api/data': 'ttse__on_http_get_data'},
-            'POST': {'/api/data': 'ttse__on_http_post_data'}
-        }
-
-        self.get_hit = 0
-        self.post_hit = 0
-        self.post_data = b""
-
-    def ttse__on_http_get_data(self, session, path, headers):
-        self.get_hit += 1
-        session.ttsc__send(b"Hello GET")
-
-    def ttse__on_http_post_data(self, session, path, headers, data):
-        self.post_hit += 1
-        self.post_data = data
-        session.ttsc__send(b"Hello POST")
-
-
-class E2EClient(ttTonic):
-    def __init__(self, port, **kwargs):
-        super().__init__(**kwargs)
-        self.port = port
-        self.get_result = None
-        self.post_result = None
-        self.active_client = None
-
-    def ttsc__start_get(self):
-        self.active_client = ttHttpGet(
-            host='127.0.0.1',
-            port=self.port,
-            path='/api/data',
-            name='get_test'
-        )
-
-    def ttse__on_get_test_result(self, client, result, status, data):
-        self.get_result = data
-
-    def ttsc__start_post(self):
-        self.active_client = ttHttpPost(
-            host='127.0.0.1',
-            port=self.port,
-            path='/api/data',
-            payload='{"key": "value"}',
-            name='post_test'
-        )
-
-    def ttse__on_post_test_result(self, client, result, status, data):
-        self.post_result = data
-
-
-class E2ETestFormula(ttDistillerFormula):
-    def __init__(self):
-        self.test_port = get_free_port()
-        super().__init__()
-
-    def creating_formula(self):
-        return (
-            ('tasktonic/log/to', 'off'),
-        )
-
-    def creating_starting_tonics(self):
-        self.server = E2EServer(port=self.test_port, name="TestServer")
-        self.client = E2EClient(port=self.test_port, name="TestClient")
-
-
-def test_end_to_end_http_communication():
-    """
-    Tests the complete L0 to L4 stack by spinning up a real server and client
-    in the same Distiller environment.
-    """
-    app = E2ETestFormula()
-    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
-
-    # Allow the server a fraction of a second to bind its listener socket
-    dist.sparkle(timeout=0.5)
-
-    # ==========================================
-    # PHASE 1: HTTP GET E2E
-    # ==========================================
-    app.client.ttsc__start_get()
-
-    # Timeout increased to 5.0s to allow for real OS TCP handshakes and potential retries
-    contract_get = {
-        'timeout': 5.0,
-        'tonics': {
-            'TestClient': {
-                'probes': ['get_result'],
-                'stop_on_probe': {'get_result': b"Hello GET"}
-            }
-        }
-    }
-
-    dist.sparkle(contract=contract_get)
-
-    assert app.server.get_hit == 1
-    assert app.client.get_result == b"Hello GET"
-    print("E2E HTTP GET flow passed.")
-
-    # ==========================================
-    # PHASE 2: HTTP POST E2E
-    # ==========================================
-    app.client.ttsc__start_post()
-
-    contract_post = {
-        'timeout': 5.0,
-        'tonics': {
-            'TestClient': {
-                'probes': ['post_result'],
-                'stop_on_probe': {'post_result': b"Hello POST"}
-            }
-        }
-    }
-
-    dist.sparkle(contract=contract_post)
-
-    assert app.server.post_hit == 1
-    assert app.server.post_data == b'{"key": "value"}'
-    assert app.client.post_result == b"Hello POST"
-    print("E2E HTTP POST flow passed.")
-
-    dist.teardown_test_environment()
-
-
-if __name__ == "__main__":
-    test_end_to_end_http_communication()
-
-
-```
-
-## `File: testing\test_ttConnect\test_ttL3HttpClientProtocol.py`
-```python
-# =================================================================================================
-# Test 5: L3 HTTP Client Protocol Test (test_ttL3HttpClientProtocol.py)
-# =================================================================================================
-from unittest.mock import patch
-from TaskTonic import ttTonic
-from TaskTonic.ttTonicStore import ttDistillerFormula
-from TaskTonic.ttTonicStore.ttConnect.ttL3HttpClientProtocol import ttL3HttpClientProtocol
-
-
-class MockL2ClientParser(ttTonic):
-    """Mocks the L2 parser to isolate the L3 HTTP Client Protocol."""
-
-    def __init__(self, connection=None, **kwargs):
-        super().__init__(**kwargs)
-        self.connection = connection
-        self.sent_data = []
-
-    def ttsc__send(self, data):
-        self.sent_data.append(data)
-
-    def ttsc__simulate_response(self, status, headers, body):
-        self.base.ttse__on_l2_http_response(status, headers, body)
-
-
-class L4MockClientApp(ttTonic):
-    """Acts as the L4 user API injecting requests into L3."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.response_status = 0
-        self.response_body = b""
-
-        conn = {
-            'role': 'client',
-            'transport': 'tcp',
-            'parser': 'http',
-            'host': 'localhost',
-            'port': 80
-        }
-        self.dut = ttL3HttpClientProtocol(connection=conn, name="DUT_L3_Client")
-
-    def ttse__on_http_response(self, status, headers, body):
-        self.response_status = status
-        self.response_body = body
-
-
-class HttpClientProtocolTestFormula(ttDistillerFormula):
-    def __init__(self):
-        super().__init__()
-
-    def creating_formula(self):
-        return (
-            ('tasktonic/log/to', 'off'),
-        )
-
-    def creating_starting_tonics(self):
-        self.l4_client = L4MockClientApp(name="L4Client")
-
-
-@patch('TaskTonic.ttTonicStore.ttConnect.ttL3HttpClientProtocol.ttL2HttpParser', new=MockL2ClientParser)
-def test_l3_client_protocol_get_formatting():
-    app = HttpClientProtocolTestFormula()
-    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
-
-    parser = app.l4_client.dut.parser
-
-    # 1. Trigger the DUT to format and send a GET request
-    app.l4_client.dut.ttsc__send_get_request(path="/api/test")
-
-    # 2. Simulate the parser receiving a valid HTTP 200 response
-    parser.ttsc__simulate_response(200, {}, b"Success")
-
-    contract = {
-        'timeout': 1.0,
-        'tonics': {
-            'L4Client': {
-                'probes': ['response_status'],
-                'stop_on_probe': {'response_status': 200}
-            }
-        }
-    }
-
-    dist.sparkle(contract=contract)
-
-    # Verify L4 received the correct data
-    assert app.l4_client.response_status == 200
-    assert app.l4_client.response_body == b"Success"
-
-    # Verify L3 correctly formatted the HTTP string for L2
-    assert len(parser.sent_data) > 0
-    assert b"GET /api/test HTTP/1.1\r\n" in parser.sent_data[0]
-    assert b"Host: localhost\r\n" in parser.sent_data[0]
-
-    dist.teardown_test_environment()
-
-
-@patch('TaskTonic.ttTonicStore.ttConnect.ttL3HttpClientProtocol.ttL2HttpParser', new=MockL2ClientParser)
-def test_l3_client_protocol_post_formatting():
-    app = HttpClientProtocolTestFormula()
-    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
-
-    parser = app.l4_client.dut.parser
-
-    app.l4_client.dut.ttsc__send_post_request(path="/api/submit", payload='{"id": 1}')
-
-    parser.ttsc__simulate_response(201, {}, b"Created")
-
-    contract = {
-        'timeout': 1.0,
-        'tonics': {
-            'L4Client': {
-                'probes': ['response_status'],
-                'stop_on_probe': {'response_status': 201}
-            }
-        }
-    }
-
-    dist.sparkle(contract=contract)
-
-    assert app.l4_client.response_status == 201
-
-    # Verify POST specific headers were generated correctly
-    sent_request = parser.sent_data[0]
-    assert b"POST /api/submit HTTP/1.1\r\n" in sent_request
-    assert b"Content-Length: 9\r\n" in sent_request
-    assert b'{"id": 1}' in sent_request
-
-    dist.teardown_test_environment()
-
-
-if __name__ == "__main__":
-    test_l3_client_protocol_get_formatting()
-    test_l3_client_protocol_post_formatting()
-    
-```
-
-## `File: testing\test_ttConnect\test_ttHttpClient.py`
-```python
-# =================================================================================================
-# Test 6: L4 HTTP Client API Test (test_ttHttpClient.py)
-# =================================================================================================
-from unittest.mock import patch
-from TaskTonic import ttTonic
-from TaskTonic.ttTonicStore import ttDistillerFormula
-from TaskTonic.ttTonicStore.ttConnect.ttHttpClient import ttHttpGet
-
-
-class MockL3ClientProtocol(ttTonic):
-    """Mocks the L3 protocol to isolate the user-facing L4 HTTP clients."""
-
-    def __init__(self, connection=None, **kwargs):
-        super().__init__(**kwargs)
-        self.connection = connection
-        self.get_requests = []
-
-    def ttsc__send_get_request(self, path, extra_headers=None):
-        self.get_requests.append(path)
-        # Directly simulate a successful HTTP 200 response back to the L4 Client
-        self.base.ttse__on_http_response(200, {}, b"Mock Data")
-
-
-class MockCallerApp(ttTonic):
-    """Simulates a user application starting an HTTP GET request."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.result_status = 0
-        self.result_data = None
-        self.client = None
-
-    def ttse__on_start(self):
-        # By instantiating ttHttpGet inside a sparkle of this tonic,
-        # TaskTonic automatically assigns MockCallerApp as its base.
-        self.client = ttHttpGet(
-            host="localhost",
-            port=80,
-            path="/test",
-            name="http_get_client"
-        )
-
-    def ttse__on_http_get_client_result(self, client, result, status, data):
-        self.result_status = status
-        self.result_data = data
-
-
-class HttpClientTestFormula(ttDistillerFormula):
-    def __init__(self):
-        super().__init__()
-
-    def creating_formula(self):
-        return (
-            ('tasktonic/log/to', 'off'),
-        )
-
-    def creating_starting_tonics(self):
-        self.caller = MockCallerApp(name="Caller")
-
-
-@patch('TaskTonic.ttTonicStore.ttConnect.ttHttpClient.ttL3HttpClientProtocol', new=MockL3ClientProtocol)
-def test_http_get_client_api_routing():
-    app = HttpClientTestFormula()
-    dist = app.ledger.get_tonic_by_name('tt_main_catalyst')
-
-    # Process the queue so the client gets instantiated inside ttse__on_start
-    dist.sparkle(timeout=0.2)
-
-    # Trigger the connection success to mimic L1/L3 behavior
-    app.caller.client.ttse__on_connected()
-
-    contract = {
-        'timeout': 2.0,
-        'tonics': {
-            'Caller': {
-                'probes': ['result_status'],
-                'stop_on_probe': {'result_status': 200}
-            }
-        }
-    }
-
-    dist.sparkle(contract=contract)
-
-    assert app.caller.result_status == 200
-    assert app.caller.result_data == b"Mock Data"
-
-    dist.teardown_test_environment()
-
-
-if __name__ == "__main__":
-    test_http_get_client_api_routing()
     
 ```
 
