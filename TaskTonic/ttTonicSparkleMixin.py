@@ -362,7 +362,7 @@ class ttTonicSparkleMixin:
     def _queue_sparkle(self, method, sparkle_name, log_tag, *args, **kwargs):
         assert_not_in_init(f"invoke sparkle '{sparkle_name}' on '{self.name}'")
 
-        if self.catalyst and self.ledger.context.get_catalyst() is not self.catalyst:
+        if self.catalyst and not self.catalyst.is_current_thread():
             args = tuple(_safe_copy(a) for a in args)
             kwargs = {k: _safe_copy(v) for k, v in kwargs.items()}
 

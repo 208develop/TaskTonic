@@ -103,6 +103,13 @@ def _coerce_subscript_key(container, raw_key):
 
 def _step_resolve(current, kind, key, root_tonic=None):
     if kind == "attr":
+        if key.endswith("()"):
+            method_name = key[:-2]
+            if hasattr(current, method_name):
+                attr = getattr(current, method_name)
+                if callable(attr):
+                    return attr()
+            return _MISSING_ATTR
         if isinstance(current, dict) and key in current:
             return current[key]
         if hasattr(current, key):

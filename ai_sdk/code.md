@@ -1,4 +1,4 @@
-# TaskTonic Tasktonic
+# TaskTonic TaskTonic
 
 ## `File: TaskTonic/__init__.py`
 ```python
@@ -1497,6 +1497,13 @@ def _coerce_subscript_key(container, raw_key):
 
 def _step_resolve(current, kind, key, root_tonic=None):
     if kind == "attr":
+        if key.endswith("()"):
+            method_name = key[:-2]
+            if hasattr(current, method_name):
+                attr = getattr(current, method_name)
+                if callable(attr):
+                    return attr()
+            return _MISSING_ATTR
         if isinstance(current, dict) and key in current:
             return current[key]
         if hasattr(current, key):
@@ -2785,6 +2792,7 @@ class ttDistillerScenario:
             self._trace_cursor = self.distiller.get_test_buffer_len()
 
         return self._build_trace_result(success=success)
+
 ```
 
 ## `File: TaskTonic/ttDistillerTrace.py`
@@ -3246,6 +3254,7 @@ class ttDistillerTrace:
 
         def __len__(self):
             return len(self._traces)
+
 ```
 
 ## `File: TaskTonic/ttDistillerTraceDoc.py`
@@ -8525,6 +8534,7 @@ from .ttDistillerPlacebo import ttPlacebo
 
 ttTonic._build_sparkle_routing()
 ttTonic.__init__ = _wrap_subclass_init(ttTonic.__init__)
+
 ```
 
 ## `File: TaskTonic/ttTonicLifecycleMixin.py`
@@ -9096,7 +9106,7 @@ class ttTonicSparkleMixin:
     def _queue_sparkle(self, method, sparkle_name, log_tag, *args, **kwargs):
         assert_not_in_init(f"invoke sparkle '{sparkle_name}' on '{self.name}'")
 
-        if self.catalyst and self.ledger.context.get_catalyst() is not self.catalyst:
+        if self.catalyst and not self.catalyst.is_current_thread():
             args = tuple(_safe_copy(a) for a in args)
             kwargs = {k: _safe_copy(v) for k, v in kwargs.items()}
 
@@ -9642,12 +9652,14 @@ class RWLock:
                 self._can_write.notify_all()
             else:
                 self._can_read.notify_all()
+
 ```
 
 ## `File: TaskTonic/internals/__init__.py`
 ```python
 from .RWLock import RWLock
 from .ttStore import ttStore
+
 ```
 
 ## `File: TaskTonic/internals/ttStore.py`
@@ -11564,6 +11576,1871 @@ class ttTimerEveryMinute(ttTimerScheduled):
         return prev_wall_trigger + 60.0
 ```
 
+## `File: TaskTonic/ttCraft/ttUiCatalyst.py`
+```python
+# TaskTonic/ttCraft/ttUiCatalyst.py
+import math
+import threading
+import time
+
+from ..ttCatalyst import ttCatalyst
+
+
+class ttUiCatalyst(ttCatalyst):
+    """
+    Abstract Catalyst base class driven by a native GUI event loop (PySide6, Tkinter, etc.).
+    Uses coalesced wake-ups, bounded per-frame sparkle slices, Clear-Check-Schedule idle
+    transitions, and exception propagation across native GUI loop boundaries.
+    """
+
+    def _init_core(self, ledger, name, shutdown_mode, is_main):
+        super()._init_core(ledger, name, shutdown_mode, is_main)
+
+        if not self.is_main:
+            raise RuntimeError(
+                f"{self.__class__.__name__} must run as MainCatalyst on the main OS thread."
+            )
+
+        max_slice_ms = float(self.ledger.formula.get("tasktonic/ui/max_slice_ms", 8.0))
+        self._max_slice_sec = max(0.001, max_slice_ms / 1000.0)
+        self._max_sparkles_per_slice = max(
+            1,
+            int(self.ledger.formula.get("tasktonic/ui/max_sparkles_per_slice", 64)),
+        )
+
+        self._wake_lock = threading.Lock()
+        self._wake_pending = False
+        self._loop_running = False
+        self._yielded_in_loop = False
+        self._captured_exc = None
+
+        self._init_ui_backend()
+
+    # ------------------------------------------------------------------
+    # Abstract hooks implemented by toolkit-specific subclasses
+    # ------------------------------------------------------------------
+    def _init_ui_backend(self):
+        raise NotImplementedError()
+
+    def _post_ui_wake(self):
+        raise NotImplementedError()
+
+    def _arm_ui_timer(self, delay_ms: int):
+        raise NotImplementedError()
+
+    def _cancel_ui_timer(self):
+        raise NotImplementedError()
+
+    def _run_ui_loop(self):
+        raise NotImplementedError()
+
+    def _quit_ui_loop(self):
+        raise NotImplementedError()
+
+    # ------------------------------------------------------------------
+    # Thread-safe coalesced wake-up & bounded UI pump
+    # ------------------------------------------------------------------
+    def wake(self):
+        """Coalesced thread-safe wake-up hook signaling the native GUI loop at most once."""
+        should_post = False
+        with self._wake_lock:
+            if self._loop_running and not self._wake_pending:
+                self._wake_pending = True
+                should_post = True
+
+        if should_post:
+            self._post_ui_wake()
+
+    def _has_immediate_work(self) -> bool:
+        """Returns True if queued work, lifecycle flags, or an expired Drop needs pumping now."""
+        if (
+            self._queue
+            or self._pending_fast_forwards
+            or self._yield_requested
+            or self._scenario_complete_flag
+            or not self._sparkling
+        ):
+            return True
+
+        now = self.now()
+        with self._drops_lock:
+            next_trigger = self.drops[0].trigger_at if self.drops else None
+
+        if next_trigger is not None and next_trigger <= now:
+            return True
+
+        with self._lifecycle_lock:
+            should_deplete = self._draining and not self._active_tonics
+
+        if should_deplete and next_trigger is None:
+            return True
+
+        return False
+
+    def _pump_ui_slice(self):
+        """
+        Executes a bounded slice of TaskTonic steps on the GUI thread, then yields back
+        to the native painter (if busy) or arms the native Drop timer (if idle).
+        """
+        if not self._loop_running:
+            return
+
+        self._cancel_ui_timer()
+        deadline = time.perf_counter() + self._max_slice_sec
+        steps = 0
+        status = "idle"
+
+        try:
+            while self._sparkling:
+                status = self._pump_once()
+
+                if status == "yield":
+                    self._yielded_in_loop = True
+                    self._quit_ui_loop()
+                    return
+
+                if status == "stop":
+                    self._quit_ui_loop()
+                    return
+
+                if status == "idle":
+                    break
+
+                steps += 1
+                if steps >= self._max_sparkles_per_slice or time.perf_counter() >= deadline:
+                    break
+        except Exception as exc:
+            self._captured_exc = exc
+            self._quit_ui_loop()
+            return
+
+        if not self._sparkling:
+            self._quit_ui_loop()
+            return
+
+        if status == "busy":
+            # Keep _wake_pending=True and yield one turn to the native GUI loop
+            self._post_ui_wake()
+            return
+
+        # Clear-Check-Schedule: prevents lost wake-ups from background Catalysts
+        repost = False
+        with self._wake_lock:
+            if self._has_immediate_work():
+                repost = True
+            else:
+                self._wake_pending = False
+
+        if repost:
+            self._post_ui_wake()
+        else:
+            timeout_sec = self._get_next_drop_timeout(default_timeout=60.0)
+            if timeout_sec > 0.0:
+                delay_ms = max(1, math.ceil(timeout_sec * 1000.0))
+            else:
+                delay_ms = 0
+            self._arm_ui_timer(delay_ms)
+
+    def _execution_loop(self):
+        self.thread = threading.current_thread()
+        self._captured_exc = None
+        self._yielded_in_loop = False
+
+        try:
+            with self._wake_lock:
+                self._loop_running = True
+                self._wake_pending = True
+
+            self._post_ui_wake()
+            self._run_ui_loop()
+        finally:
+            self._cancel_ui_timer()
+            with self._wake_lock:
+                self._loop_running = False
+                self._wake_pending = False
+
+            if not self._yielded_in_loop and not self._sparkling:
+                self._on_loop_exit()
+                if self._depleted_in_loop and not self.is_main:
+                    self._emit_lifecycle("unregister")
+
+        if self._captured_exc is not None:
+            exc = self._captured_exc
+            self._captured_exc = None
+            raise exc
+        
+```
+
+## `File: TaskTonic/ttCraft/ttPySide/__init__.py`
+```python
+# TaskTonic/ttCraft/ttPySide/__init__.py
+from .ttPysideCatalyst import ttPysideCatalyst
+from .ttPysideTonic import ttPysideTonic
+
+__all__ = [
+    "ttPysideCatalyst",
+    "ttPysideTonic",
+]
+```
+
+## `File: TaskTonic/ttCraft/ttPySide/ttPysideCatalyst.py`
+```python
+# TaskTonic/ttCraft/ttPySide/ttPysideCatalyst.py
+import sys
+
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QObject, QTimer
+from PySide6.QtWidgets import QApplication
+import shiboken6
+
+from ..ttUiCatalyst import ttUiCatalyst
+
+
+class _SparkleWakeEvent(QEvent):
+    EVENT_TYPE = QEvent.Type(QEvent.registerEventType())
+
+    def __init__(self):
+        super().__init__(_SparkleWakeEvent.EVENT_TYPE)
+
+
+class _QtWakeBridge(QObject):
+    """Internal QObject owned by ttPysideCatalyst to receive thread-safe Qt wake events."""
+
+    def __init__(self, catalyst: "ttPysideCatalyst"):
+        super().__init__()
+        self._catalyst = catalyst
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._on_timer_timeout)
+
+    def customEvent(self, event):
+        if event.type() == _SparkleWakeEvent.EVENT_TYPE:
+            event.accept()
+            self._catalyst._pump_ui_slice()
+        else:
+            super().customEvent(event)
+
+    def _on_timer_timeout(self):
+        self._catalyst._pump_ui_slice()
+
+    def arm_timer(self, delay_ms: int):
+        if shiboken6.isValid(self._timer):
+            self._timer.start(delay_ms)
+
+    def cancel_timer(self):
+        if shiboken6.isValid(self._timer) and self._timer.isActive():
+            self._timer.stop()
+
+
+class ttPysideCatalyst(ttUiCatalyst):
+    """
+    PySide6-backed MainCatalyst for TaskTonic v0.3.
+    Drives TaskTonic Sparkles and Drops directly inside the Qt main event loop.
+    """
+
+    def _init_ui_backend(self):
+        app_args = self.ledger.formula.get("tasktonic/ui/app_args", None)
+        existing_app = QApplication.instance()
+        if existing_app is not None:
+            self.qt_app = existing_app
+        else:
+            self.qt_app = QApplication(app_args if app_args is not None else sys.argv)
+
+        # Let TaskTonic depletion control shutdown so all teardown hooks finish cleanly
+        self.qt_app.setQuitOnLastWindowClosed(False)
+        self.qt_app.aboutToQuit.connect(self._on_qt_about_to_quit)
+
+        self._qt_bridge = _QtWakeBridge(self)
+        self._active_event_loop = None
+
+    def _on_qt_about_to_quit(self):
+        self.request_stop()
+
+    def _post_ui_wake(self):
+        bridge = self._qt_bridge
+        if bridge is not None and shiboken6.isValid(bridge):
+            QCoreApplication.postEvent(bridge, _SparkleWakeEvent())
+
+    def _arm_ui_timer(self, delay_ms: int):
+        bridge = self._qt_bridge
+        if bridge is not None and shiboken6.isValid(bridge):
+            bridge.arm_timer(delay_ms)
+
+    def _cancel_ui_timer(self):
+        bridge = self._qt_bridge
+        if bridge is not None and shiboken6.isValid(bridge):
+            bridge.cancel_timer()
+
+    def _run_ui_loop(self):
+        loop = QEventLoop()
+        self._active_event_loop = loop
+        try:
+            loop.exec()
+        finally:
+            self._active_event_loop = None
+
+    def _quit_ui_loop(self):
+        loop = self._active_event_loop
+        if loop is not None and loop.isRunning():
+            loop.quit()
+
+    def _on_loop_exit(self):
+        try:
+            self.qt_app.aboutToQuit.disconnect(self._on_qt_about_to_quit)
+        except (RuntimeError, TypeError):
+            pass
+
+        bridge = self._qt_bridge
+        self._qt_bridge = None
+        if bridge is not None and shiboken6.isValid(bridge):
+            bridge.cancel_timer()
+            bridge.deleteLater()
+
+        # Flush deferred deletes so C++ widgets destroyed during teardown release cleanly
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QCoreApplication.processEvents()
+```
+
+## `File: TaskTonic/ttCraft/ttPySide/ttPysideTonic.py`
+```python
+# TaskTonic/ttCraft/ttPySide/ttPysideTonic.py
+from collections import deque
+import inspect
+from typing import Any, Dict, Optional, Tuple, Type
+
+from PySide6.QtCore import QEvent, QObject
+from PySide6.QtWidgets import QWidget
+import shiboken6
+
+from ...ttDistillerPlacebo import ttPlacebo
+from ...ttTonic import ttTonic
+
+_TT_BLUEPRINT_ATTR = "_tt_ui_blueprint"
+_TT_BOUND_TONIC_ATTR = "_tt_ui_tonic"
+_RESERVED_TONIC_KWARGS = frozenset({
+    "name",
+    "catalyst",
+    "crucial",
+    "payload",
+    "owns_view",
+})
+_AUTO_PARENT = object()
+
+
+class _QtViewEventFilter(QObject):
+    """Intercepts Qt close events on a bound view and routes them to ttse__on_close_event()."""
+
+    def __init__(self, tonic: "ttPysideTonic"):
+        super().__init__()
+        self._tonic = tonic
+
+    def eventFilter(self, watched, event):
+        tonic = self._tonic
+        if tonic is None or watched is not tonic.view:
+            return False
+
+        if event.type() == QEvent.Type.Close:
+            if tonic.life_cycle.is_in_use():
+                event.ignore()
+                caller_label = f"QtUI:{tonic.name}"
+                with tonic.ledger.context.override_caller(caller_label):
+                    tonic.ttse__on_close_event()
+                return True
+            return False
+
+        return False
+
+    def detach(self):
+        self._tonic = None
+
+
+class ttPysideTonic(ttTonic):
+    """
+    Composition-based TaskTonic base class for PySide6 views.
+
+    Define a nested 'View' QWidget/QMainWindow subclass (or assign an external widget class
+    to 'View'), place child views inside parent views via 'ChildTonic.get_view(parent, ...)',
+    and bind Qt signals declaratively with 'ttqt__<signal>' or 'ttqt__<widget>__<signal>'
+    (including state prefixes such as 'ttqt_idle__btn_start__clicked').
+    """
+
+    _tt_custom_prefixes = ("scoop", "ttqt")
+    _tt_flavor = {
+        "catalyst": "MainCatalyst",
+    }
+
+    View: Optional[Type[QWidget]] = None
+    expected_view_type: Any = None
+    expected_widgets: Any = None
+
+    def __init__(
+        self,
+        view: Any = None,
+        parent: Any = _AUTO_PARENT,
+        owns_view: Optional[bool] = None,
+        view_kwargs: Optional[Dict[str, Any]] = None,
+        name: Optional[str] = None,
+        catalyst: Any = None,
+        crucial: bool = False,
+        payload: Any = None,
+    ):
+        super().__init__(
+            name=name,
+            catalyst=catalyst,
+            crucial=crucial,
+            payload=payload,
+        )
+        self._init_view = view
+        self._init_qt_parent = parent
+        self._init_view_kwargs = dict(view_kwargs) if view_kwargs else {}
+        self._owns_view = owns_view
+
+        if view is not None and not isinstance(view, type):
+            self.view = view
+        else:
+            self.view = None
+
+        self._qt_destroyed = False
+        self._qt_connections = []
+        self._qt_event_filter: Optional[_QtViewEventFilter] = None
+        self._destroyed_slot = None
+
+    # ------------------------------------------------------------------
+    # Class-level View Factory & Fail-Fast Validation
+    # ------------------------------------------------------------------
+    @classmethod
+    def get_view(
+        cls,
+        parent: Any = None,
+        *,
+        view: Any = None,
+        view_kwargs: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ):
+        """
+        Builds (or adopts an alternative) Qt widget, validates it against this Tonic's
+        contract, attaches the Tonic blueprint for automatic hydration, and returns the widget.
+        """
+        if view is not None and not isinstance(view, type):
+            widget = view
+            tonic_kwargs = dict(kwargs)
+        else:
+            view_cls = view if view is not None else cls.View
+            if view_cls is None:
+                raise RuntimeError(
+                    f"{cls.__name__} defines no 'View' class and no 'view' argument was provided."
+                )
+            v_kwargs, tonic_kwargs = cls._split_get_view_kwargs(
+                view_cls,
+                kwargs,
+                explicit_view_kwargs=view_kwargs,
+            )
+            widget = cls._construct_view(view_cls, parent, v_kwargs)
+
+        if isinstance(widget, QObject) and shiboken6.isValid(widget):
+            tonic_name = tonic_kwargs.get("name")
+            if tonic_name and not widget.objectName():
+                widget.setObjectName(str(tonic_name))
+
+        cls.validate_view(widget)
+
+        if getattr(widget, _TT_BLUEPRINT_ATTR, None) is not None:
+            raise RuntimeError(
+                f"Widget '{widget}' already has a pending TaskTonic UI blueprint attached."
+            )
+        if getattr(widget, _TT_BOUND_TONIC_ATTR, None) is not None:
+            raise RuntimeError(
+                f"Widget '{widget}' is already bound to a TaskTonic instance."
+            )
+
+        setattr(widget, _TT_BLUEPRINT_ATTR, (cls, tonic_kwargs))
+        return widget
+
+    @classmethod
+    def _split_get_view_kwargs(
+        cls,
+        view_cls: Type[Any],
+        kwargs: Dict[str, Any],
+        explicit_view_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        v_kwargs = dict(explicit_view_kwargs) if explicit_view_kwargs else {}
+        t_kwargs: Dict[str, Any] = {}
+
+        if not kwargs:
+            return v_kwargs, t_kwargs
+
+        view_params, view_has_varkw = cls._inspect_init_params(view_cls)
+        tonic_params, _ = cls._inspect_init_params(cls)
+
+        for key, val in kwargs.items():
+            if key in _RESERVED_TONIC_KWARGS:
+                t_kwargs[key] = val
+            elif key in view_params:
+                v_kwargs[key] = val
+            elif key in tonic_params:
+                t_kwargs[key] = val
+            elif view_has_varkw:
+                v_kwargs[key] = val
+            else:
+                t_kwargs[key] = val
+
+        return v_kwargs, t_kwargs
+
+    @staticmethod
+    def _inspect_init_params(target_cls: Type[Any]):
+        try:
+            sig = inspect.signature(target_cls.__init__)
+        except (TypeError, ValueError):
+            return set(), False
+
+        param_names = set()
+        has_varkw = False
+        for p_name, param in sig.parameters.items():
+            if p_name in ("self", "parent"):
+                continue
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                has_varkw = True
+            elif param.kind != inspect.Parameter.VAR_POSITIONAL:
+                param_names.add(p_name)
+
+        return param_names, has_varkw
+
+    @staticmethod
+    def _construct_view(view_cls: Type[Any], parent: Any, view_kwargs: Dict[str, Any]):
+        if parent is None:
+            try:
+                sig = inspect.signature(view_cls.__init__)
+                params = list(sig.parameters.values())[1:]
+                accepts_parent = any(
+                    p.name == "parent"
+                    or p.kind in (
+                        inspect.Parameter.VAR_POSITIONAL,
+                        inspect.Parameter.VAR_KEYWORD,
+                    )
+                    for p in params
+                )
+                if not accepts_parent:
+                    return view_cls(**view_kwargs)
+            except (TypeError, ValueError):
+                pass
+            return view_cls(None, **view_kwargs)
+
+        return view_cls(parent, **view_kwargs)
+
+    @classmethod
+    def _parse_qt_sparkle(cls, sparkle_name: str) -> Tuple[Optional[str], str]:
+        rest = sparkle_name[6:]  # strip 'ttqt__'
+        if not rest:
+            raise RuntimeError(
+                f"Invalid naming for sparkle '{sparkle_name}'. "
+                f"Expected 'ttqt__<signal>' or 'ttqt__<widget>__<signal>'."
+            )
+        if "__" in rest:
+            widget_name, signal_name = rest.rsplit("__", 1)
+            return widget_name, signal_name
+        return None, rest
+
+    @staticmethod
+    def _resolve_child_widget(root_widget: Any, widget_name: str):
+        child = getattr(root_widget, widget_name, None)
+        if child is not None:
+            return child
+
+        ui_holder = getattr(root_widget, "ui", None)
+        if ui_holder is not None:
+            child = getattr(ui_holder, widget_name, None)
+            if child is not None:
+                return child
+
+        if isinstance(root_widget, QObject) and shiboken6.isValid(root_widget):
+            return root_widget.findChild(QObject, widget_name)
+
+        return None
+
+    @staticmethod
+    def _is_qt_signal(obj: Any) -> bool:
+        return (
+            obj is not None
+            and callable(getattr(obj, "connect", None))
+            and callable(getattr(obj, "disconnect", None))
+        )
+
+    @classmethod
+    def validate_view(cls, widget: Any) -> None:
+        """
+        Fail-fast validation checking expected_view_type, expected_widgets,
+        and every declared 'ttqt__' widget/signal interface.
+        Override in subclasses to enforce additional custom view contracts.
+        """
+        if widget is None or not isinstance(widget, QObject) or not shiboken6.isValid(widget):
+            raise TypeError(
+                f"{cls.__name__} requires a valid PySide6 QObject/QWidget view, got {widget!r}."
+            )
+
+        if cls.expected_view_type is not None:
+            if not isinstance(widget, cls.expected_view_type):
+                raise TypeError(
+                    f"{cls.__name__} expects view of type {cls.expected_view_type}, "
+                    f"got {type(widget).__name__}."
+                )
+
+        if cls.expected_widgets:
+            if isinstance(cls.expected_widgets, dict):
+                for w_name, w_type in cls.expected_widgets.items():
+                    found = cls._resolve_child_widget(widget, w_name)
+                    if found is None:
+                        raise RuntimeError(
+                            f"View '{type(widget).__name__}' for '{cls.__name__}' "
+                            f"is missing required child widget '{w_name}'."
+                        )
+                    if w_type is not None and not isinstance(found, w_type):
+                        raise TypeError(
+                            f"Child widget '{w_name}' on '{cls.__name__}' must be of type "
+                            f"{w_type}, got {type(found).__name__}."
+                        )
+            else:
+                for w_name in cls.expected_widgets:
+                    found = cls._resolve_child_widget(widget, w_name)
+                    if found is None:
+                        raise RuntimeError(
+                            f"View '{type(widget).__name__}' for '{cls.__name__}' "
+                            f"is missing required child widget '{w_name}'."
+                        )
+
+        interfaces = getattr(cls, "_tt_interfaces", ()) or ()
+        for sparkle_name in interfaces:
+            if not sparkle_name.startswith("ttqt__"):
+                continue
+
+            w_name, s_name = cls._parse_qt_sparkle(sparkle_name)
+            if w_name is None:
+                target = widget
+                target_label = type(widget).__name__
+            else:
+                target = cls._resolve_child_widget(widget, w_name)
+                if target is None:
+                    raise RuntimeError(
+                        f"Widget '{w_name}' not found on view '{type(widget).__name__}' "
+                        f"for '{cls.__name__}.{sparkle_name}'."
+                    )
+                target_label = w_name
+
+            signal_obj = getattr(target, s_name, None)
+            if not cls._is_qt_signal(signal_obj):
+                raise RuntimeError(
+                    f"Signal '{s_name}' not found on '{target_label}' "
+                    f"for '{cls.__name__}.{sparkle_name}'."
+                )
+
+    # ------------------------------------------------------------------
+    # Lifecycle, Hydration & Signal Binding (UI Thread)
+    # ------------------------------------------------------------------
+    def _bind_custom_prefixes(self):
+        # Deferred until _ttss__startup_routine() runs on the UI Catalyst thread
+        pass
+
+    @property
+    def view_alive(self) -> bool:
+        """Returns True if self.view exists and its underlying C++ QObject is still valid."""
+        return (
+            self.view is not None
+            and not self._qt_destroyed
+            and shiboken6.isValid(self.view)
+        )
+
+    @staticmethod
+    def tonic_of(widget: Any) -> Optional[ttTonic]:
+        """Returns the TaskTonic (or ttPlacebo) instance bound to 'widget', or None."""
+        if widget is None:
+            return None
+        return getattr(widget, _TT_BOUND_TONIC_ATTR, None)
+
+    def activate_view(self, widget: Any) -> ttTonic:
+        """
+        Activates a widget prepared with 'ChildTonic.get_view(...)' dynamically during a Sparkle.
+        The calling Tonic automatically becomes the 'base' in ttLedger.
+        """
+        existing = getattr(widget, _TT_BOUND_TONIC_ATTR, None)
+        if existing is not None:
+            return existing
+
+        blueprint = getattr(widget, _TT_BLUEPRINT_ATTR, None)
+        if blueprint is None:
+            raise RuntimeError(
+                f"Widget '{widget}' has no blueprint attached. "
+                f"Create it via 'SomeTonic.get_view(...)' before calling activate_view()."
+            )
+
+        delattr(widget, _TT_BLUEPRINT_ATTR)
+        child_cls, child_kwargs = blueprint
+        child_tonic = child_cls(view=widget, **child_kwargs)
+        setattr(widget, _TT_BOUND_TONIC_ATTR, child_tonic)
+        return child_tonic
+
+    def _resolve_auto_qt_parent(self):
+        if self._init_qt_parent is not _AUTO_PARENT:
+            return self._init_qt_parent
+
+        cursor = getattr(self, "_tt_parent", None)
+        while cursor is not None:
+            candidate_view = getattr(cursor, "view", None)
+            if isinstance(candidate_view, QWidget) and shiboken6.isValid(candidate_view):
+                return candidate_view
+            cursor = getattr(cursor, "_tt_parent", None)
+
+        return None
+
+    def _ttss__startup_routine(self):
+        super()._ttss__startup_routine()
+
+        if self.view is None:
+            view_cls = self._init_view if isinstance(self._init_view, type) else self.View
+            if view_cls is None:
+                raise RuntimeError(
+                    f"{self.__class__.__name__} has no 'View' class and received no 'view' instance."
+                )
+            qt_parent = self._resolve_auto_qt_parent()
+            self.view = self._construct_view(view_cls, qt_parent, self._init_view_kwargs)
+            if self.name and isinstance(self.view, QObject) and not self.view.objectName():
+                self.view.setObjectName(str(self.name))
+            if self._owns_view is None:
+                self._owns_view = True
+        else:
+            if self._owns_view is None:
+                is_top_level = (
+                    isinstance(self.view, QWidget)
+                    and shiboken6.isValid(self.view)
+                    and self.view.parent() is None
+                )
+                self._owns_view = is_top_level
+
+        self.validate_view(self.view)
+
+        if hasattr(self.view, _TT_BLUEPRINT_ATTR):
+            delattr(self.view, _TT_BLUEPRINT_ATTR)
+        setattr(self.view, _TT_BOUND_TONIC_ATTR, self)
+
+        self._install_qt_lifecycle_hooks()
+        self._bind_qt_signals()
+        self._hydrate_children(self.view)
+
+    def _install_qt_lifecycle_hooks(self):
+        self._qt_event_filter = _QtViewEventFilter(self)
+        self.view.installEventFilter(self._qt_event_filter)
+
+        def _on_destroyed(_obj=None):
+            self._on_qt_view_destroyed()
+
+        self._destroyed_slot = _on_destroyed
+        self.view.destroyed.connect(_on_destroyed)
+
+    def _bind_qt_signals(self):
+        interfaces = getattr(self.__class__, "_tt_interfaces", ()) or ()
+        for sparkle_name in interfaces:
+            if not sparkle_name.startswith("ttqt__"):
+                continue
+
+            w_name, s_name = self._parse_qt_sparkle(sparkle_name)
+            if w_name is None:
+                target = self.view
+                caller_label = f"QtUI:{self.name}"
+            else:
+                target = self._resolve_child_widget(self.view, w_name)
+                caller_label = f"QtUI:{w_name}"
+
+            signal_obj = getattr(target, s_name)
+            tonic_wrapper = getattr(self, sparkle_name)
+
+            def _make_slot(wrapper, label):
+                def _qt_slot(*args, **kwargs):
+                    if not self.life_cycle.is_in_use():
+                        return
+                    with self.ledger.context.override_caller(label):
+                        wrapper(*args, **kwargs)
+                return _qt_slot
+
+            slot_fn = _make_slot(tonic_wrapper, caller_label)
+            try:
+                signal_obj.connect(slot_fn)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"[ttPySide] Failed to connect '{sparkle_name}': {exc}"
+                ) from exc
+
+            self._qt_connections.append((signal_obj, slot_fn))
+
+    def _hydrate_children(self, root_widget: QObject):
+        """
+        Walks the Qt child tree and activates the direct next layer of child UI blueprints
+        within this Tonic's execution scope so ttLedger mirrors the UI hierarchy automatically.
+        """
+        queue = deque(root_widget.children())
+        while queue:
+            child = queue.popleft()
+            if child is self._qt_event_filter:
+                continue
+
+            if getattr(child, _TT_BLUEPRINT_ATTR, None) is not None:
+                self.activate_view(child)
+                # Stop descending: the newly activated child Tonic hydrates its own subtree
+                continue
+
+            if getattr(child, _TT_BOUND_TONIC_ATTR, None) is not None:
+                continue
+
+            if isinstance(child, QObject) and shiboken6.isValid(child):
+                queue.extend(child.children())
+
+    # ------------------------------------------------------------------
+    # Safe Dual-Tree Teardown (TaskTonic -> Qt AND Qt -> TaskTonic)
+    # ------------------------------------------------------------------
+    def _disconnect_qt_events(self):
+        for signal_obj, slot_fn in self._qt_connections:
+            try:
+                signal_obj.disconnect(slot_fn)
+            except (RuntimeError, TypeError):
+                pass
+        self._qt_connections.clear()
+
+    def _detach_qt_lifecycle_hooks(self):
+        if self._destroyed_slot is not None and self.view_alive:
+            try:
+                self.view.destroyed.disconnect(self._destroyed_slot)
+            except (RuntimeError, TypeError):
+                pass
+        self._destroyed_slot = None
+
+        if self._qt_event_filter is not None:
+            if self.view_alive:
+                try:
+                    self.view.removeEventFilter(self._qt_event_filter)
+                except RuntimeError:
+                    pass
+            self._qt_event_filter.detach()
+            self._qt_event_filter = None
+
+    def _detach_child_ui_tonics(self):
+        """
+        Detaches still-active child ttPysideTonic widgets before deleting self.view so
+        parent C++ deletion never destroys a child widget while its Tonic is still finishing.
+        Ownership (_owns_view=True) transfers to each detached child Tonic to prevent leaks.
+        """
+        if not self.view_alive:
+            return
+
+        queue = deque(self.view.children())
+        while queue:
+            child = queue.popleft()
+            if child is self._qt_event_filter:
+                continue
+
+            bound_tonic = getattr(child, _TT_BOUND_TONIC_ATTR, None)
+            if bound_tonic is not None:
+                if (
+                    isinstance(bound_tonic, ttPysideTonic)
+                    and not isinstance(bound_tonic, ttPlacebo)
+                    and not bound_tonic.life_cycle.is_finished()
+                ):
+                    bound_tonic._owns_view = True
+                    if isinstance(child, QWidget) and shiboken6.isValid(child):
+                        child.hide()
+                        child.setParent(None)
+                continue
+
+            if isinstance(child, QObject) and shiboken6.isValid(child):
+                queue.extend(child.children())
+
+    def _on_qt_view_destroyed(self):
+        self._qt_destroyed = True
+        self._disconnect_qt_events()
+        self._destroyed_slot = None
+        if self._qt_event_filter is not None:
+            self._qt_event_filter.detach()
+            self._qt_event_filter = None
+
+        if self.life_cycle.is_in_use():
+            self._queue_follow_up_sparkle("ttsc__finish")
+
+    def _ttss__complete_finish(self):
+        self._disconnect_qt_events()
+        self._detach_qt_lifecycle_hooks()
+
+        view_to_delete = None
+        if self.view_alive:
+            if getattr(self.view, _TT_BOUND_TONIC_ATTR, None) is self:
+                delattr(self.view, _TT_BOUND_TONIC_ATTR)
+            if self._owns_view:
+                if isinstance(self.view, QWidget):
+                    self.view.hide()
+                self._detach_child_ui_tonics()
+                view_to_delete = self.view
+
+        super()._ttss__complete_finish()
+
+        if view_to_delete is not None and shiboken6.isValid(view_to_delete):
+            if isinstance(view_to_delete, QWidget):
+                view_to_delete.close()
+            view_to_delete.deleteLater()
+
+    def ttse__on_close_event(self):
+        """Default handler when the user closes the Qt window. Override to intercept."""
+        self.finish()
+```
+
+## `File: TaskTonic/ttCraft/ttTkInter/__init__.py`
+```python
+# TaskTonic/ttCraft/ttTkInter/__init__.py
+from .ttTkinterCatalyst import ttTkinterCatalyst
+from .ttTkinterTonic import ttTkinterTonic
+
+__all__ = [
+    "ttTkinterCatalyst",
+    "ttTkinterTonic",
+]
+
+```
+
+## `File: TaskTonic/ttCraft/ttTkInter/ttTkinterCatalyst.py`
+```python
+# TaskTonic/ttCraft/ttTkInter/ttTkinterCatalyst.py
+import atexit
+import os
+import sys
+import time
+import tkinter as tk
+
+from ..ttUiCatalyst import ttUiCatalyst
+
+
+def _ensure_tcl_tk_env():
+    """Resolves TCL_LIBRARY / TK_LIBRARY in Windows venvs (Python 3.13 lookup bug)."""
+    if sys.platform != "win32":
+        return
+
+    tcl_env = os.environ.get("TCL_LIBRARY", "")
+    tk_env = os.environ.get("TK_LIBRARY", "")
+    tcl_ok = bool(tcl_env) and os.path.isdir(tcl_env)
+    tk_ok = bool(tk_env) and os.path.isdir(tk_env)
+    if tcl_ok and tk_ok:
+        return
+
+    candidate_roots = (
+        os.path.join(sys.base_prefix, "tcl"),
+        os.path.join(sys.prefix, "tcl"),
+    )
+    for tcl_root in candidate_roots:
+        if not os.path.isdir(tcl_root):
+            continue
+
+        entries = sorted(os.listdir(tcl_root))
+        if not tcl_ok:
+            for entry in entries:
+                if entry.startswith("tcl"):
+                    full = os.path.join(tcl_root, entry)
+                    if os.path.isfile(os.path.join(full, "init.tcl")):
+                        os.environ["TCL_LIBRARY"] = full
+                        tcl_ok = True
+                        break
+
+        if not tk_ok:
+            for entry in entries:
+                if entry.startswith("tk"):
+                    full = os.path.join(tcl_root, entry)
+                    if os.path.isfile(os.path.join(full, "tk.tcl")):
+                        os.environ["TK_LIBRARY"] = full
+                        tk_ok = True
+                        break
+
+        if tcl_ok and tk_ok:
+            return
+
+
+def _create_hidden_tk_root() -> tk.Tk:
+    """Creates a hidden tk.Tk() root with retry for the transient Windows Tcl init.tcl glitch."""
+    _ensure_tcl_tk_env()
+    last_exc = None
+    for attempt in range(3):
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            return root
+        except tk.TclError as exc:
+            last_exc = exc
+            if "init.tcl" not in str(exc) or attempt == 2:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+    raise last_exc
+
+
+class ttTkinterCatalyst(ttUiCatalyst):
+    """
+    Tkinter-backed MainCatalyst for TaskTonic v0.3.
+    Reuses a single hidden tk.Tk() root per process (analogous to QApplication.instance()),
+    cleans up child widgets on loop exit, and destroys the Tcl interpreter at process exit.
+    """
+
+    _shared_tk_root = None
+    _atexit_registered = False
+
+    @classmethod
+    def _acquire_shared_root(cls) -> tk.Tk:
+        root = cls._shared_tk_root
+        if root is not None:
+            try:
+                if root.winfo_exists():
+                    root.withdraw()
+                    return root
+            except tk.TclError:
+                pass
+            cls._shared_tk_root = None
+
+        root = _create_hidden_tk_root()
+        cls._shared_tk_root = root
+        if not cls._atexit_registered:
+            atexit.register(cls._destroy_shared_root)
+            cls._atexit_registered = True
+        return root
+
+    @classmethod
+    def _destroy_shared_root(cls):
+        root = cls._shared_tk_root
+        cls._shared_tk_root = None
+        if root is not None:
+            try:
+                if root.winfo_exists():
+                    root.destroy()
+            except tk.TclError:
+                pass
+
+    def _init_ui_backend(self):
+        self._bg_poll_ms = max(
+            1,
+            int(self.ledger.formula.get("tasktonic/ui/tk_poll_ms", 10)),
+        )
+        self._tk_root = self._acquire_shared_root()
+        self._wake_after_id = None
+        self._timer_after_id = None
+
+    @property
+    def tk_root(self):
+        """Returns the hidden root tk.Tk instance driving the Tcl/Tk event loop."""
+        return self._tk_root
+
+    def _post_ui_wake(self):
+        root = self._tk_root
+        if root is None:
+            return
+
+        # Tcl/Tk is single-threaded: only call root.after() from the UI thread.
+        # Background threads rely on _wake_pending + the bounded idle timer in _arm_ui_timer().
+        if not self.is_current_thread():
+            return
+
+        if self._wake_after_id is not None:
+            return
+
+        try:
+            self._wake_after_id = root.after(0, self._on_tk_wake)
+        except tk.TclError:
+            self._wake_after_id = None
+
+    def _on_tk_wake(self):
+        self._wake_after_id = None
+        self._pump_ui_slice()
+
+    def _on_tk_timer(self):
+        self._timer_after_id = None
+        self._pump_ui_slice()
+
+    def _arm_ui_timer(self, delay_ms: int):
+        root = self._tk_root
+        if root is None:
+            return
+
+        self._cancel_ui_timer()
+        with self._wake_lock:
+            if self._wake_pending:
+                effective_ms = 0
+            else:
+                effective_ms = min(delay_ms, self._bg_poll_ms)
+
+        try:
+            self._timer_after_id = root.after(effective_ms, self._on_tk_timer)
+        except tk.TclError:
+            self._timer_after_id = None
+
+    def _cancel_ui_timer(self):
+        root = self._tk_root
+        timer_id = self._timer_after_id
+        self._timer_after_id = None
+        if root is not None and timer_id is not None:
+            try:
+                root.after_cancel(timer_id)
+            except tk.TclError:
+                pass
+
+    def _cancel_ui_wake(self):
+        root = self._tk_root
+        wake_id = self._wake_after_id
+        self._wake_after_id = None
+        if root is not None and wake_id is not None:
+            try:
+                root.after_cancel(wake_id)
+            except tk.TclError:
+                pass
+
+    def _run_ui_loop(self):
+        root = self._tk_root
+        if root is None:
+            return
+        root.mainloop()
+
+    def _quit_ui_loop(self):
+        root = self._tk_root
+        if root is None:
+            return
+        try:
+            root.quit()
+        except tk.TclError:
+            pass
+
+    def _on_loop_exit(self):
+        self._cancel_ui_timer()
+        self._cancel_ui_wake()
+
+        root = self._tk_root
+        self._tk_root = None
+        if root is not None:
+            try:
+                if root.winfo_exists():
+                    for child in list(root.winfo_children()):
+                        try:
+                            child.destroy()
+                        except tk.TclError:
+                            pass
+            except tk.TclError:
+                pass
+```
+
+## `File: TaskTonic/ttCraft/ttTkInter/ttTkinterTonic.py`
+```python
+# TaskTonic/ttCraft/ttTkInter/ttTkinterTonic.py
+from collections import deque
+import inspect
+import tkinter as tk
+from typing import Any, Dict, Optional, Tuple, Type
+
+from ...ttDistillerPlacebo import ttPlacebo
+from ...ttTonic import ttTonic
+
+_TT_BLUEPRINT_ATTR = "_tt_ui_blueprint"
+_TT_BOUND_TONIC_ATTR = "_tt_ui_tonic"
+_RESERVED_TONIC_KWARGS = frozenset({
+    "name",
+    "catalyst",
+    "crucial",
+    "payload",
+    "owns_view",
+})
+_AUTO_PARENT = object()
+_COMMAND_ALIASES = frozenset({"command", "clicked"})
+_VAR_TRACE_MODES = {
+    "write": "write",
+    "changed": "write",
+    "read": "read",
+    "unset": "unset",
+}
+
+
+def _is_tk_alive(widget: Any) -> bool:
+    if widget is None or not isinstance(widget, tk.Misc):
+        return False
+    try:
+        return bool(widget.winfo_exists())
+    except tk.TclError:
+        return False
+
+
+def _to_tk_event_sequence(event_name: str) -> str:
+    if event_name.startswith("virtual_"):
+        virtual_name = event_name[8:]
+        if not virtual_name:
+            raise RuntimeError("Invalid virtual event name 'virtual_'. Expected 'virtual_<Name>'.")
+        return f"<<{virtual_name}>>"
+    return f"<{event_name.replace('_', '-')}>"
+
+
+def _safe_unbind(widget: tk.Misc, sequence: str, funcid: str) -> None:
+    """Removes only 'funcid' from 'sequence' without clearing sibling Tk bindings."""
+    try:
+        current = widget.bind(sequence)
+        if current:
+            remaining = [
+                line for line in current.splitlines()
+                if funcid not in line
+            ]
+            widget.bind(sequence, "\n".join(remaining))
+        widget.deletecommand(funcid)
+    except tk.TclError:
+        pass
+
+
+class ttTkinterTonic(ttTonic):
+    """
+    Composition-based TaskTonic base class for Tkinter / ttk views.
+
+    Define a nested 'View' tk.Toplevel/ttk.Frame subclass (or assign an external widget class
+    to 'View'), place child views inside parent views via 'ChildTonic.get_view(parent, ...)',
+    and bind Tk callbacks/events declaratively with 'tttk__<event>' or
+    'tttk__<widget>__<event>' (including state prefixes such as
+    'tttk_idle__btn_start__command' or 'tttk_ready__clicked').
+    """
+
+    _tt_custom_prefixes = ("scoop", "tttk")
+    _tt_flavor = {
+        "catalyst": "MainCatalyst",
+    }
+
+    View: Optional[Type[tk.Misc]] = None
+    expected_view_type: Any = None
+    expected_widgets: Any = None
+
+    def __init__(
+        self,
+        view: Any = None,
+        parent: Any = _AUTO_PARENT,
+        owns_view: Optional[bool] = None,
+        view_kwargs: Optional[Dict[str, Any]] = None,
+        name: Optional[str] = None,
+        catalyst: Any = None,
+        crucial: bool = False,
+        payload: Any = None,
+    ):
+        super().__init__(
+            name=name,
+            catalyst=catalyst,
+            crucial=crucial,
+            payload=payload,
+        )
+        self._init_view = view
+        self._init_tk_parent = parent
+        self._init_view_kwargs = dict(view_kwargs) if view_kwargs else {}
+        self._owns_view = owns_view
+
+        if view is not None and not isinstance(view, type):
+            self.view = view
+        else:
+            self.view = None
+
+        self._tk_destroyed = False
+        self._tk_command_widgets = []
+        self._tk_event_bindings = []
+        self._tk_var_traces = []
+        self._destroy_bind_id = None
+        self._has_wm_protocol = False
+        self._pending_view_children = set()
+        self._awaiting_destroy_ancestors = []
+
+    # ------------------------------------------------------------------
+    # Class-level View Factory & Fail-Fast Validation
+    # ------------------------------------------------------------------
+    @classmethod
+    def get_view(
+        cls,
+        parent: Any = None,
+        *,
+        view: Any = None,
+        view_kwargs: Optional[Dict[str, Any]] = None,
+        **kwargs,
+    ):
+        """
+        Builds (or adopts an alternative) Tkinter widget, validates it against this Tonic's
+        contract, attaches the Tonic blueprint for automatic hydration, and returns the widget.
+        """
+        created_here = False
+        if view is not None and not isinstance(view, type):
+            widget = view
+            tonic_kwargs = dict(kwargs)
+        else:
+            view_cls = view if view is not None else cls.View
+            if view_cls is None:
+                raise RuntimeError(
+                    f"{cls.__name__} defines no 'View' class and no 'view' argument was provided."
+                )
+            v_kwargs, tonic_kwargs = cls._split_get_view_kwargs(
+                view_cls,
+                kwargs,
+                explicit_view_kwargs=view_kwargs,
+            )
+            widget = cls._construct_view(view_cls, parent, v_kwargs)
+            created_here = True
+
+        try:
+            cls.validate_view(widget)
+        except Exception:
+            if created_here and _is_tk_alive(widget):
+                try:
+                    widget.destroy()
+                except tk.TclError:
+                    pass
+            raise
+
+        if getattr(widget, _TT_BLUEPRINT_ATTR, None) is not None:
+            raise RuntimeError(
+                f"Widget '{widget}' already has a pending TaskTonic UI blueprint attached."
+            )
+        if getattr(widget, _TT_BOUND_TONIC_ATTR, None) is not None:
+            raise RuntimeError(
+                f"Widget '{widget}' is already bound to a TaskTonic instance."
+            )
+
+        setattr(widget, _TT_BLUEPRINT_ATTR, (cls, tonic_kwargs))
+        return widget
+
+    @classmethod
+    def _split_get_view_kwargs(
+        cls,
+        view_cls: Type[Any],
+        kwargs: Dict[str, Any],
+        explicit_view_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        v_kwargs = dict(explicit_view_kwargs) if explicit_view_kwargs else {}
+        t_kwargs: Dict[str, Any] = {}
+
+        if not kwargs:
+            return v_kwargs, t_kwargs
+
+        view_params, view_has_varkw = cls._inspect_init_params(view_cls)
+        tonic_params, _ = cls._inspect_init_params(cls)
+
+        for key, val in kwargs.items():
+            if key in _RESERVED_TONIC_KWARGS:
+                t_kwargs[key] = val
+            elif key in view_params:
+                v_kwargs[key] = val
+            elif key in tonic_params:
+                t_kwargs[key] = val
+            elif view_has_varkw:
+                v_kwargs[key] = val
+            else:
+                t_kwargs[key] = val
+
+        return v_kwargs, t_kwargs
+
+    @staticmethod
+    def _inspect_init_params(target_cls: Type[Any]):
+        try:
+            sig = inspect.signature(target_cls.__init__)
+        except (TypeError, ValueError):
+            return set(), False
+
+        param_names = set()
+        has_varkw = False
+        for p_name, param in sig.parameters.items():
+            if p_name in ("self", "master", "parent"):
+                continue
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                has_varkw = True
+            elif param.kind != inspect.Parameter.VAR_POSITIONAL:
+                param_names.add(p_name)
+
+        return param_names, has_varkw
+
+    @staticmethod
+    def _construct_view(view_cls: Type[Any], parent: Any, view_kwargs: Dict[str, Any]):
+        if parent is None:
+            try:
+                sig = inspect.signature(view_cls.__init__)
+                params = list(sig.parameters.values())[1:]
+                accepts_parent = any(
+                    p.name in ("master", "parent")
+                    or p.kind in (
+                        inspect.Parameter.VAR_POSITIONAL,
+                        inspect.Parameter.VAR_KEYWORD,
+                    )
+                    for p in params
+                )
+                if not accepts_parent:
+                    return view_cls(**view_kwargs)
+            except (TypeError, ValueError):
+                pass
+            return view_cls(None, **view_kwargs)
+
+        return view_cls(parent, **view_kwargs)
+
+    @classmethod
+    def _parse_tk_sparkle(cls, sparkle_name: str) -> Tuple[Optional[str], str]:
+        rest = sparkle_name[6:]  # strip 'tttk__'
+        if not rest:
+            raise RuntimeError(
+                f"Invalid naming for sparkle '{sparkle_name}'. "
+                f"Expected 'tttk__<event>' or 'tttk__<widget>__<event>'."
+            )
+        if "__" in rest:
+            widget_name, event_name = rest.rsplit("__", 1)
+            return widget_name, event_name
+        return None, rest
+
+    @staticmethod
+    def _resolve_child_widget(root_widget: Any, widget_name: str):
+        child = getattr(root_widget, widget_name, None)
+        if child is not None:
+            return child
+
+        ui_holder = getattr(root_widget, "ui", None)
+        if ui_holder is not None:
+            child = getattr(ui_holder, widget_name, None)
+            if child is not None:
+                return child
+
+        if _is_tk_alive(root_widget):
+            children_map = getattr(root_widget, "children", None)
+            if isinstance(children_map, dict) and widget_name in children_map:
+                return children_map[widget_name]
+
+        return None
+
+    @classmethod
+    def _validate_target_event(
+        cls,
+        target: Any,
+        target_label: str,
+        event_name: str,
+        sparkle_name: str,
+    ) -> None:
+        if isinstance(target, tk.Variable):
+            if event_name not in _VAR_TRACE_MODES:
+                raise RuntimeError(
+                    f"Unsupported tk.Variable event '{event_name}' on '{target_label}' "
+                    f"for '{cls.__name__}.{sparkle_name}'. "
+                    f"Expected one of: {sorted(_VAR_TRACE_MODES.keys())}."
+                )
+            return
+
+        if not _is_tk_alive(target):
+            raise RuntimeError(
+                f"Target '{target_label}' for '{cls.__name__}.{sparkle_name}' "
+                f"is not an active Tkinter widget."
+            )
+
+        if event_name in _COMMAND_ALIASES:
+            try:
+                supported_keys = target.keys()
+            except tk.TclError:
+                supported_keys = ()
+            if "command" not in supported_keys:
+                raise RuntimeError(
+                    f"Widget '{target_label}' ({type(target).__name__}) does not support "
+                    f"'command' for '{cls.__name__}.{sparkle_name}'."
+                )
+            return
+
+        seq = _to_tk_event_sequence(event_name)
+        try:
+            # Query-mode bind(seq) returns "" silently in Tcl/Tk; validate via a dummy bindtag
+            target.tk.call("bind", "_tt_validate_tag", seq, "break")
+            target.tk.call("bind", "_tt_validate_tag", seq, "")
+        except tk.TclError as exc:
+            raise RuntimeError(
+                f"Invalid Tkinter event '{seq}' on '{target_label}' "
+                f"for '{cls.__name__}.{sparkle_name}': {exc}"
+            ) from exc
+
+    @classmethod
+    def validate_view(cls, widget: Any) -> None:
+        """
+        Fail-fast validation checking expected_view_type, expected_widgets,
+        and every declared 'tttk__' widget/event interface.
+        Override in subclasses to enforce additional custom view contracts.
+        """
+        if not _is_tk_alive(widget):
+            raise TypeError(
+                f"{cls.__name__} requires an active Tkinter widget/window view, got {widget!r}."
+            )
+
+        if cls.expected_view_type is not None:
+            if not isinstance(widget, cls.expected_view_type):
+                raise TypeError(
+                    f"{cls.__name__} expects view of type {cls.expected_view_type}, "
+                    f"got {type(widget).__name__}."
+                )
+
+        if cls.expected_widgets:
+            if isinstance(cls.expected_widgets, dict):
+                for w_name, w_type in cls.expected_widgets.items():
+                    found = cls._resolve_child_widget(widget, w_name)
+                    if found is None:
+                        raise RuntimeError(
+                            f"View '{type(widget).__name__}' for '{cls.__name__}' "
+                            f"is missing required child widget '{w_name}'."
+                        )
+                    if w_type is not None and not isinstance(found, w_type):
+                        raise TypeError(
+                            f"Child widget '{w_name}' on '{cls.__name__}' must be of type "
+                            f"{w_type}, got {type(found).__name__}."
+                        )
+            else:
+                for w_name in cls.expected_widgets:
+                    found = cls._resolve_child_widget(widget, w_name)
+                    if found is None:
+                        raise RuntimeError(
+                            f"View '{type(widget).__name__}' for '{cls.__name__}' "
+                            f"is missing required child widget '{w_name}'."
+                        )
+
+        interfaces = getattr(cls, "_tt_interfaces", ()) or ()
+        for sparkle_name in interfaces:
+            if not sparkle_name.startswith("tttk__"):
+                continue
+
+            w_name, ev_name = cls._parse_tk_sparkle(sparkle_name)
+            if w_name is None:
+                target = widget
+                target_label = type(widget).__name__
+            else:
+                target = cls._resolve_child_widget(widget, w_name)
+                if target is None:
+                    raise RuntimeError(
+                        f"Widget '{w_name}' not found on view '{type(widget).__name__}' "
+                        f"for '{cls.__name__}.{sparkle_name}'."
+                    )
+                target_label = w_name
+
+            cls._validate_target_event(target, target_label, ev_name, sparkle_name)
+
+    # ------------------------------------------------------------------
+    # Lifecycle, Hydration & Event Binding (UI Thread)
+    # ------------------------------------------------------------------
+    def _bind_custom_prefixes(self):
+        # Deferred until _ttss__startup_routine() runs on the UI Catalyst thread
+        pass
+
+    @property
+    def view_alive(self) -> bool:
+        """Returns True if self.view exists and its underlying Tcl/Tk widget is still valid."""
+        return not self._tk_destroyed and _is_tk_alive(self.view)
+
+    @staticmethod
+    def tonic_of(widget: Any) -> Optional[ttTonic]:
+        """Returns the TaskTonic (or ttPlacebo) instance bound to 'widget', or None."""
+        if widget is None:
+            return None
+        return getattr(widget, _TT_BOUND_TONIC_ATTR, None)
+
+    def request_close(self) -> None:
+        """Routes a programmatic close request through the same close guard as WM_DELETE_WINDOW."""
+        if self.life_cycle.is_in_use():
+            caller_label = f"TkUI:{self.name}"
+            with self.ledger.context.override_caller(caller_label):
+                self.ttse__on_close_event()
+
+    def activate_view(self, widget: Any) -> ttTonic:
+        """
+        Activates a widget prepared with 'ChildTonic.get_view(...)' dynamically during a Sparkle.
+        The calling Tonic automatically becomes the 'base' in ttLedger.
+        """
+        existing = getattr(widget, _TT_BOUND_TONIC_ATTR, None)
+        if existing is not None:
+            return existing
+
+        blueprint = getattr(widget, _TT_BLUEPRINT_ATTR, None)
+        if blueprint is None:
+            raise RuntimeError(
+                f"Widget '{widget}' has no blueprint attached. "
+                f"Create it via 'SomeTonic.get_view(...)' before calling activate_view()."
+            )
+
+        delattr(widget, _TT_BLUEPRINT_ATTR)
+        child_cls, child_kwargs = blueprint
+        child_tonic = child_cls(view=widget, **child_kwargs)
+        setattr(widget, _TT_BOUND_TONIC_ATTR, child_tonic)
+        return child_tonic
+
+    def _resolve_auto_tk_parent(self):
+        if self._init_tk_parent is not _AUTO_PARENT:
+            return self._init_tk_parent
+
+        cursor = getattr(self, "_tt_parent", None)
+        while cursor is not None:
+            candidate_view = getattr(cursor, "view", None)
+            if _is_tk_alive(candidate_view):
+                return candidate_view
+            cursor = getattr(cursor, "_tt_parent", None)
+
+        return getattr(self.catalyst, "tk_root", None)
+
+    def _ttss__startup_routine(self):
+        super()._ttss__startup_routine()
+
+        if self.view is None:
+            view_cls = self._init_view if isinstance(self._init_view, type) else self.View
+            if view_cls is None:
+                raise RuntimeError(
+                    f"{self.__class__.__name__} has no 'View' class and received no 'view' instance."
+                )
+            tk_parent = self._resolve_auto_tk_parent()
+            self.view = self._construct_view(view_cls, tk_parent, self._init_view_kwargs)
+            if self._owns_view is None:
+                self._owns_view = True
+        else:
+            if self._owns_view is None:
+                tk_root = getattr(self.catalyst, "tk_root", None)
+                is_top_level = isinstance(self.view, tk.Toplevel) or (
+                    tk_root is not None and getattr(self.view, "master", None) is tk_root
+                )
+                self._owns_view = is_top_level
+
+        self.validate_view(self.view)
+
+        if hasattr(self.view, _TT_BLUEPRINT_ATTR):
+            delattr(self.view, _TT_BLUEPRINT_ATTR)
+        setattr(self.view, _TT_BOUND_TONIC_ATTR, self)
+
+        self._install_tk_lifecycle_hooks()
+        self._bind_tk_events()
+        self._hydrate_children(self.view)
+
+    def _install_tk_lifecycle_hooks(self):
+        if isinstance(self.view, tk.Wm):
+            self.view.protocol("WM_DELETE_WINDOW", self._on_wm_delete_window)
+            self._has_wm_protocol = True
+
+        def _on_destroy(event):
+            if event.widget is self.view:
+                self._on_tk_view_destroyed()
+
+        self._destroy_bind_id = self.view.bind("<Destroy>", _on_destroy, add="+")
+
+    def _on_wm_delete_window(self):
+        self.request_close()
+
+    def _bind_tk_events(self):
+        interfaces = getattr(self.__class__, "_tt_interfaces", ()) or ()
+        for sparkle_name in interfaces:
+            if not sparkle_name.startswith("tttk__"):
+                continue
+
+            w_name, ev_name = self._parse_tk_sparkle(sparkle_name)
+            if w_name is None:
+                target = self.view
+                caller_label = f"TkUI:{self.name}"
+            else:
+                target = self._resolve_child_widget(self.view, w_name)
+                caller_label = f"TkUI:{w_name}"
+
+            tonic_wrapper = getattr(self, sparkle_name)
+
+            if isinstance(target, tk.Variable):
+                mode = _VAR_TRACE_MODES[ev_name]
+
+                def _make_var_cb(var_obj, wrapper, label):
+                    def _var_slot(*_trace_args):
+                        if not self.life_cycle.is_in_use():
+                            return
+                        try:
+                            val = var_obj.get()
+                        except tk.TclError:
+                            return
+                        with self.ledger.context.override_caller(label):
+                            wrapper(val)
+                    return _var_slot
+
+                cb = _make_var_cb(target, tonic_wrapper, caller_label)
+                trace_id = target.trace_add(mode, cb)
+                self._tk_var_traces.append((target, mode, trace_id))
+                continue
+
+            if ev_name in _COMMAND_ALIASES:
+                def _make_cmd_cb(wrapper, label):
+                    def _cmd_slot(*args, **kwargs):
+                        if not self.life_cycle.is_in_use():
+                            return
+                        with self.ledger.context.override_caller(label):
+                            wrapper(*args, **kwargs)
+                    return _cmd_slot
+
+                cb = _make_cmd_cb(tonic_wrapper, caller_label)
+                target.configure(command=cb)
+                self._tk_command_widgets.append(target)
+                continue
+
+            seq = _to_tk_event_sequence(ev_name)
+
+            def _make_event_cb(wrapper, label):
+                def _ev_slot(event):
+                    if not self.life_cycle.is_in_use():
+                        return
+                    with self.ledger.context.override_caller(label):
+                        wrapper(event)
+                return _ev_slot
+
+            cb = _make_event_cb(tonic_wrapper, caller_label)
+            funcid = target.bind(seq, cb, add="+")
+            self._tk_event_bindings.append((target, seq, funcid))
+
+    def _hydrate_children(self, root_widget: tk.Misc):
+        """
+        Walks the Tkinter child tree and activates the direct next layer of child UI blueprints
+        within this Tonic's execution scope so ttLedger mirrors the UI hierarchy automatically.
+        """
+        if not _is_tk_alive(root_widget):
+            return
+
+        queue = deque(root_widget.winfo_children())
+        while queue:
+            child = queue.popleft()
+            if getattr(child, _TT_BLUEPRINT_ATTR, None) is not None:
+                self.activate_view(child)
+                continue
+
+            if getattr(child, _TT_BOUND_TONIC_ATTR, None) is not None:
+                continue
+
+            if _is_tk_alive(child):
+                queue.extend(child.winfo_children())
+
+    # ------------------------------------------------------------------
+    # Safe Dual-Tree Teardown (Deferred Parent Destroy + External Destroy)
+    # ------------------------------------------------------------------
+    def _disconnect_tk_events(self):
+        for widget in self._tk_command_widgets:
+            if _is_tk_alive(widget):
+                try:
+                    widget.configure(command="")
+                except tk.TclError:
+                    pass
+        self._tk_command_widgets.clear()
+
+        for widget, seq, funcid in self._tk_event_bindings:
+            if _is_tk_alive(widget):
+                _safe_unbind(widget, seq, funcid)
+        self._tk_event_bindings.clear()
+
+        for var_obj, mode, trace_id in self._tk_var_traces:
+            try:
+                var_obj.trace_remove(mode, trace_id)
+            except tk.TclError:
+                pass
+        self._tk_var_traces.clear()
+
+    def _detach_tk_lifecycle_hooks(self):
+        if self._has_wm_protocol and self.view_alive and isinstance(self.view, tk.Wm):
+            try:
+                self.view.protocol("WM_DELETE_WINDOW", "")
+            except tk.TclError:
+                pass
+        self._has_wm_protocol = False
+
+        if self._destroy_bind_id is not None and self.view_alive:
+            _safe_unbind(self.view, "<Destroy>", self._destroy_bind_id)
+        self._destroy_bind_id = None
+
+    def _collect_active_descendant_ui_tonics(self):
+        """Finds all still-active ttTkinterTonic descendants hosted inside self.view."""
+        active = []
+        if not self.view_alive:
+            return active
+
+        queue = deque(self.view.winfo_children())
+        while queue:
+            child = queue.popleft()
+            bound_tonic = getattr(child, _TT_BOUND_TONIC_ATTR, None)
+            if (
+                isinstance(bound_tonic, ttTkinterTonic)
+                and not isinstance(bound_tonic, ttPlacebo)
+                and not bound_tonic.life_cycle.is_finished()
+            ):
+                active.append(bound_tonic)
+
+            if _is_tk_alive(child):
+                queue.extend(child.winfo_children())
+
+        return active
+
+    def _hide_owned_view(self):
+        if not self.view_alive:
+            return
+        try:
+            if isinstance(self.view, tk.Wm):
+                self.view.withdraw()
+            else:
+                mgr = self.view.winfo_manager()
+                if mgr == "pack":
+                    self.view.pack_forget()
+                elif mgr == "grid":
+                    self.view.grid_forget()
+                elif mgr == "place":
+                    self.view.place_forget()
+        except tk.TclError:
+            pass
+
+    def _destroy_owned_view(self):
+        if not self.view_alive:
+            return
+        try:
+            self.view.destroy()
+        except tk.TclError:
+            pass
+        self._tk_destroyed = True
+
+    def _on_descendant_ui_finished(self, child_tonic: "ttTkinterTonic"):
+        self._pending_view_children.discard(child_tonic)
+        if not self._pending_view_children and self._owns_view:
+            self._destroy_owned_view()
+
+    def _on_tk_view_destroyed(self):
+        self._tk_destroyed = True
+        self._destroy_bind_id = None
+        self._has_wm_protocol = False
+        self._tk_command_widgets.clear()
+        self._tk_event_bindings.clear()
+
+        for var_obj, mode, trace_id in self._tk_var_traces:
+            try:
+                var_obj.trace_remove(mode, trace_id)
+            except tk.TclError:
+                pass
+        self._tk_var_traces.clear()
+
+        if self.life_cycle.is_in_use():
+            self._queue_follow_up_sparkle("ttsc__finish")
+
+    def _ttss__complete_finish(self):
+        self._disconnect_tk_events()
+        self._detach_tk_lifecycle_hooks()
+
+        destroy_now = False
+        if self.view_alive:
+            if getattr(self.view, _TT_BOUND_TONIC_ATTR, None) is self:
+                delattr(self.view, _TT_BOUND_TONIC_ATTR)
+
+            if self._owns_view:
+                self._hide_owned_view()
+                active_children = self._collect_active_descendant_ui_tonics()
+                if active_children:
+                    # Tcl/Tk cannot reparent widgets: defer parent destroy until children finish
+                    self._pending_view_children = set(active_children)
+                    for child in active_children:
+                        child._awaiting_destroy_ancestors.append(self)
+                else:
+                    destroy_now = True
+
+        super()._ttss__complete_finish()
+
+        if destroy_now:
+            self._destroy_owned_view()
+
+        ancestors = list(self._awaiting_destroy_ancestors)
+        self._awaiting_destroy_ancestors.clear()
+        for ancestor in ancestors:
+            ancestor._on_descendant_ui_finished(self)
+
+    def ttse__on_close_event(self):
+        """Default handler when WM_DELETE_WINDOW fires. Override (even per state) to intercept."""
+        self.finish()
+
+```
+
 ## `File: TaskTonic/ttLab/__init__.py`
 ```python
 """
@@ -11576,4428 +13453,5 @@ this namespace may evolve or graduate to the craft package once finalized.
 """
 
 __all__ = []
-```
-
-## `File: TaskTonic/ttLoggers/__init__.py`
-```python
-from .ttScreenLogger import ttLogService, ttScreenLogService
-from .ttIpLogger import ttIpLogService
-```
-
-## `File: TaskTonic/ttLoggers/ttIpLogger.py`
-```python
-from TaskTonic.ttLogger import ttLogService, ttLog
-from TaskTonic.ttTonicStore.ttNetworking import TcpDictSocketHandler
-
-
-class ttIpLogService(ttLogService):
-    _tt_force_stealth_logging = False
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.net = None
-        self.counter = None
-
-        prj = self.ledger.formula.at('tasktonic/project')
-        target = self.ledger.formula.get('tasktonic/log/target', 'localhost:1767')
-        self.log_bucket = [{
-            'start_new_session': True,
-            'project': prj['name'].v,
-            'start@': prj['started@'].v,
-            'target': target,
-            'logger_version': 0,
-        }]
-
-    def put_log(self, log):
-        # if self._log.get('íd', -1)==-1: return
-        self.ttsc__add_log(log)
-
-    def ttse__on_start(self):
-        self.counter = 0
-        target = self.ledger.formula.get('tasktonic/log/to/target', 'localhost:1767')
-        target = self.ledger.formula.get('app_data/startup_args/target', target)
-
-        if isinstance(target, int):
-            target_host = 'localhost'
-            target_port = target
-        elif isinstance(target, str):
-            s = target.split(':')
-            target_host = s[0] if len(s) == 2 else 'localhost'
-            target_port = int(s[-1])
-        else:
-            raise TypeError(f'Logger target [{target}] has wrong type')
-
-        self.net = TcpDictSocketHandler(as_client=True, host=target_host, port=target_port)
-        self.log(f'Connecting to log service at {target_host}:{target_port}')
-        self.to_state('wait_for_connection')
-
-    def ttse__on_socket_status(self, status, info=None):
-        self.log(f"Network status changed: {status}")
-
-    def ttse__on_socket_connected(self, addr):
-        self.to_state('connected')
-        self.log(f"Connected to log service at {addr}")
-
-    def ttsc_wait_for_connection__add_log(self, log):
-        self.log_bucket.append(log)
-
-    def ttse_connected__on_enter(self):
-        for log in self.log_bucket:
-            self.net.ttsc__send_data(log)
-        self.log_bucket = []
-
-    def ttsc_connected__add_log(self, log):
-        self.net.ttsc__send_data(log)
-
-    def ttse_connected__on_disconnected(self):
-        self.to_state('disconnected')
-        self.log('Log server disconnected')
-
-    def ttsc_disconnected__add_log(self, log):
-        pass
-
-
-
-```
-
-## `File: TaskTonic/ttLoggers/ttScreenLogger.py`
-```python
-from ..ttTimer import ttTimerRepeat
-from ..ttLogger import ttLogService
-import time
-
-class ttScreenLogService(ttLogService):
-
-    def __init__(self, name=None):
-        super().__init__()
-        self.log_records = []
-        prj = self.ledger.formula.at('tasktonic/project')
-        ts = prj['started@'].v
-        lt = time.localtime(ts)
-        l_time_start = f'{time.strftime("%H%M%S", lt)}.{int((ts - int(ts)) * 1000):03d}'
-
-        print(f"[{l_time_start}] TaskTonic log for {prj['name'].v}, started at {time.strftime('%H:%M:%S', lt)}")
-        print(41 * '-=')
-
-    def _tt_init_service_base(self, base, *args, **kwargs):
-        self.log(close_log=True)
-
-    def put_log(self, log):
-        # if self._log.get('íd', -1) == -1: return
-        self.ttsc__add_log(log)
-
-    def ttse__on_start(self):
-        pass
-
-    def ttse__on_finished(self):
-        print(41*'-=')
-        print('Logging finished')
-        print(self.ledger.sdump())
-
-    def ttsc__add_log(self, log):
-        """
-        Formats and prints the collected log entry for an event, then resets it.
-        """
-        l_id = log.get('id', -1)
-        if l_id < 0:
-            raise RuntimeError(f'Error in log entry {log}')
-
-        if log.get('lifecycle',{}).get('phase', '') == 'creation':
-            while len(self.log_records) <= l_id:
-                self.log_records.append(None)
-            self.log_records[l_id] = log.copy()
-
-        sparkle_name = log.get('sparkle', '')
-        sparkle_state_idx = log.get('state', -1)
-
-        if sparkle_name == '_ttinternal_state_change_to':
-            sparkle_name = f" TO STATE [{self.log_records[l_id]['lifecycle']['states'][log['lifecycle']['new_state']]}]"
-
-        ts = log['start@']
-        lt = time.localtime(ts)
-        l_time_start = f'{time.strftime("%H%M%S", lt)}.{int((ts - int(ts)) * 1000):03d}'
-
-        header = f"{self.log_records[l_id]['lifecycle']['name']}"
-        if sparkle_state_idx >= 0:
-            header += f"[{self.log_records[l_id]['lifecycle']['states'][sparkle_state_idx]}]"
-        header += f".{sparkle_name}"
-
-        dont_print_flags = ['id', 'start@', 'log', 'sparkle', 'state', 'sparkles', 'states', 'duration']
-        flags_to_print = {k: v for k, v in log.items() if k not in dont_print_flags}
-
-        du = log.get('duration',0.0)
-        l_du = '' if du <= .15 else f'DURATION: {du:1.3f} sec !!! '
-
-        print(f"[{l_time_start}] {l_id:02d} - {header:.<65} {l_du}{flags_to_print}")
-        if l_states := log.get('states'):
-            print(f"{16 * ' '}== STATES: |", end='')
-            for state in l_states: print(f" {state} |", end='')
-            print()
-        if l_sparkles := log.get('sparkles'):
-            print(f"{16 * ' '}== SPARKLES: |", end='')
-            for sparkle in l_sparkles:
-                if not sparkle.startswith('_ttss'): print(f" {sparkle} |", end='')
-            print()
-
-        if log.get('log'):
-            for line in log['log']:
-                line = str(line).replace('\n', f"\n{18*' '}")
-                print(f"{16 * ' '}- {line}")
-```
-
-## `File: TaskTonic/ttTonicStore/__init__.py`
-```python
-'''
-Deprecated!!!
-
-Replace modules from this directory to ttCraft (finals) or ttLab (experimentals)
-'''
-
-
-
-from .ttTimerScheduled import (ttTimerEveryYear, ttTimerEveryMonth, ttTimerEveryWeek, ttTimerEveryDay,
-                               ttTimerEveryHour, ttTimerEveryMinute)
-
-# Optional imports for PySide6
-try:
-    from .ttPyside6Ui import ttPyside6Ui
-    from .ttPysideWidget import ttPysideWindow, ttPysideWidget
-except ImportError:
-    pass
-
-# Optional imports for Tkinter
-try:
-    from .ttTkinterUi import ttTkinterUi
-    from .ttTkinterWidget import ttTkinterFrame
-except ImportError:
-    pass
-```
-
-## `File: TaskTonic/ttTonicStore/_design_sepc_continued.md`
-# TaskTonic Network Architecture Guide
-
-This document outlines the four-layer network stack in the TaskTonic framework. It provides a blueprint for building persistent connections, such as WebSocket clients, and custom data protocols like String, Dict, and JSON.
-
-## The Four-Layer Architecture
-
-TaskTonic uses a strict separation of concerns to maximize code reusability across servers and clients.
-
-### Layer 1 (L1) - Transport
-Handles raw OS-level socket I/O using non-blocking selectors. It knows nothing about the data it transmits.
-*   **Components:** `ttL1TcpListener` (for accepting server connections), `ttL1TcpSocketHandler` (for active client/server data streams).
-*   **Responsibilities:** Reading bytes from the network, writing bytes to the network, and managing connection drops or retries.
-
-### Layer 2 (L2) - Framing & Parsing
-The extraction layer. It buffers raw bytes from L1 and slices them into complete, logical messages (frames).
-*   **Components:** `ttL2HttpParser`, `ttL2JsonParser`, `ttL2StringParser`.
-*   **Responsibilities:** Detecting the start and end of a message to prevent data fragmentation.
-*   **Strategies:**
-    *   **Delimiter-based:** (Used for String/JSON). Reads until a specific byte is found (e.g., `\n` or `\0`).
-    *   **Length-prefixed:** (Used for Binary/Dict/WebSocket). Reads a fixed-size header to determine the exact payload length, then waits for exactly that many bytes.
-
-### Layer 3 (L3) - Protocol
-The state machine engine. It enforces protocol rules, handles timeouts, and routes cleanly parsed data to the user application.
-*   **Components:** `ttL3HttpProtocol`, `ttL3HttpClientProtocol`, `ttL3WsClientProtocol`.
-*   **Responsibilities:** Connection handshakes, keep-alive pings, converting Python objects to L2-compatible bytes (and vice versa), and protocol-specific routing.
-
-### Layer 4 (L4) - User API
-The high-level user interface. This is the code the end-user interacts with.
-*   **Components:** `ttTcpServer`, `ttWsClient`, `ttTcpClient`.
-*   **Responsibilities:** Providing easy-to-use hooks (e.g., `ttse__on_start`, `ttse__ws_rcv_data`) without exposing the underlying socket mechanics.
-
----
-
-## Implementing Data Protocols (String, JSON, Dict)
-
-To build persistent TCP connections for custom data, you need to pair an L2 Parser with an L3 Protocol.
-
-### 1. The String Protocol
-*   **L2 (`ttL2StringParser`):** Uses a delimiter (e.g., `\n`). It buffers bytes until it finds the delimiter, decodes the chunk to UTF-8, and passes the complete string to L3.
-*   **L3 (`ttL3StringProtocol`):** Receives the string. It can offer simple routing (e.g., if the string starts with `"CMD:"`, route to a specific command handler in L4).
-
-### 2. The JSON Protocol
-*   **L2 (`ttL2JsonParser`):** Similar to the String parser, it uses a delimiter (like `\n` or `\0`) to frame the data. Relying purely on counting `{` and `}` is not recommended due to escape characters.
-*   **L3 (`ttL3JsonProtocol`):** Receives the complete JSON string from L2, calls `json.loads()`, and passes the resulting Python dictionary to L4. It catches JSON decoding errors and can send an error response back.
-
-### 3. The Dict Protocol (Binary/Pickle/MessagePack)
-*   **L2 (`ttL2DictParser`):** Uses a Length-Prefixed approach. It reads the first 4 bytes to determine the payload size (e.g., an integer representing 512 bytes). It buffers until exactly 512 bytes are received, then passes the binary payload to L3.
-*   **L3 (`ttL3DictProtocol`):** Receives the binary payload, deserializes it (using `pickle`, `msgpack`, or similar), and delivers a native Python dictionary to L4.
-
----
-
-## Blueprint: WebSocket Client
-
-The WebSocket client utilizes the existing TCP connection handler but requires a specific L3 Protocol to manage the handshake and a masking mechanism for outgoing data.
-
-1.  **L1 Transport:** Uses `ttL1TcpSocketHandler` in 'client' mode.
-2.  **L3 Protocol (`ttL3WsClientProtocol`):**
-    *   Generates a random base64 `Sec-WebSocket-Key`.
-    *   Sends an HTTP GET request with `Upgrade: websocket`.
-    *   Validates the server's HTTP 101 response.
-    *   Instructs the L2 Parser to switch to WebSocket mode.
-    *   **Crucial:** Applies a 4-byte mask to all outgoing WebSocket frames before sending them to L2 (as required by RFC 6455 for clients).
-3.  **L4 API (`ttWsClient`):** Exposes `ttse__ws_connected`, `ttse__ws_rcv_data`, and `ttsc__send_message` to the developer.
-
----
-
-## TaskTonic Framework: Dos & Don'ts
-
-*   **Do:** Ensure all code, class names, variables, and comments are written exclusively in English.
-*   **Do:** Start all statements inside a control block (like `if`, `for`, `while`) on a new, properly indented line. Never place code on the same line as the colon.
-*   **Do:** Enforce a strict maximum line length of 120 characters across the framework to maintain readability.
-*   **Do:** Always wrap markdown code blocks in exactly four backticks.
-*   **Do:** Use the `Protocol` suffix for all Layer 3 classes to clearly distinguish them from Layer 4 `Session` classes.
-*   **Don't:** Mix protocol state logic (L3) with framing logic (L2). Keep the layers strictly isolated.
-
----
-
-## `File: TaskTonic/ttTonicStore/ttDistiller.py`
-```python
-from TaskTonic import ttLiquid, ttCatalyst, ttFormula, ttLog, ttSparkleStack
-import queue, threading, time, copy
-
-
-class ttDistillerFormula(ttFormula):
-    def __init__(self, *args, **kwargs):
-        sp_stck = ttSparkleStack()
-
-        # Enable tracing strictly for this specific thread's stack
-        sp_stck.trace_sync_calls = True
-
-        # Prepare a buffer for traces occurring before the catalyst is born
-        sp_stck.early_sync_traces = []
-
-        super().__init__(*args, **kwargs)
-
-    def creating_main_catalyst(self):
-        # 2. Instantiate the Distiller instead of the regular Catalyst
-        distiller = ttDistiller(name='tt_main_catalyst')
-
-        # 3. Setup initial status dict so very early sync traces have a place to land
-        distiller.active_status = {
-            'status': 'starting',
-            'start@': time.time(),
-            'sparkle_trace': [],
-        }
-        # Flush the early buffered traces into the newly created Distiller
-        return distiller
-
-
-class ttDistiller(ttCatalyst):
-    """
-    The TaskTonic Test Harness
-       The Distiller is the dedicated testing environment for the TaskTonic framework. Where the Catalyst
-       is designed for high-speed, real-time production, the Distiller is its analytical counterpart,
-       designed for controlled observation and debugging.
-    """
-    _tt_force_log_mode = ttLog.STEALTH
-
-    def __init__(self, name='tt_main_catalyst', **kwargs):
-        super().__init__(name=name, **kwargs)
-
-    def start_sparkling(self):
-        sp_stck = ttSparkleStack()
-        sp_stck.catalyst = self
-
-        self.thread_id = threading.get_ident()
-        sp_stck.catalyst = self
-        self.sparkling = True
-
-    def sparkle(self,
-                sparkle_count=None,
-                timeout=None,
-                till_state_in=None,
-                till_sparkle_in=None,
-                contract=None):
-
-        status = {}
-        sp_stck = ttSparkleStack()
-        if self.sparkling:
-            if contract is None:
-                contract = {}
-
-            def ccheck(item, default, ext=None, force_list=False):
-                c = ext if ext is not None else contract.get(item, default)
-                if force_list and not isinstance(c, list):
-                    c = [c]
-                contract[item] = c
-
-            ccheck('timeout', 3600.0, timeout)
-            ccheck('till_state_in', [], till_state_in, force_list=True)
-            ccheck('till_sparkle_in', [], till_sparkle_in, force_list=True)
-            ccheck('probes', [], force_list=True)
-
-            # Always start a fresh status for every sparkle run
-            status = {
-                'status': 'running',
-                'start@': time.time(),
-                'sparkle_trace': [],
-            }
-
-            # Ingest early buffered sync traces (e.g., from formula initialization) if they exist
-            if hasattr(self, 'early_sync_traces') and self.early_sync_traces:
-                status['sparkle_trace'].extend(self.early_sync_traces)
-                self.early_sync_traces = []
-
-            # Temporarily bind for synchronous injections occurring *during* this loop
-            self.active_status = status
-
-            ending_at = time.time() + contract['timeout']
-
-            while self.sparkling and not status.get('stop_condition', False):
-                reference = time.time()
-                next_timer_expire = 0.0
-                while next_timer_expire == 0.0:
-                    next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60.0
-
-                if reference + next_timer_expire > ending_at:
-                    next_timer_expire = ending_at - reference
-                    if next_timer_expire < 0.0:
-                        next_timer_expire = 0.0
-
-                try:
-                    item = self.catalyst_queue.get(timeout=next_timer_expire)
-                    instance, sparkle, args, kwargs, sp_stck.source = item
-
-                    self.execute_with_testlog(instance, sparkle, args, kwargs, status, contract)
-
-                    # Update the source in the sparkle stack so extra_sparkles (like state changes)
-                    # are correctly attributed to the tonic that triggered them.
-                    sp_stck.source = (instance, sparkle.__name__)
-
-                    if sparkle_count:
-                        sparkle_count -= 1
-
-                    # State transitions must never be interrupted.
-                    # Drain the extra_sparkles completely.
-                    while self.extra_sparkles:
-                        instance_ex, sparkle_ex, args_ex, kwargs_ex = self.extra_sparkles.pop(0)
-                        self.execute_with_testlog(instance_ex, sparkle_ex, args_ex, kwargs_ex, status, contract)
-                        if sparkle_count:
-                            sparkle_count -= 1
-
-                except queue.Empty:
-                    pass
-
-                if time.time() >= ending_at:
-                    status.setdefault('stop_condition', []).append('timeout')
-                if sparkle_count is not None and sparkle_count <= 0:
-                    status.setdefault('stop_condition', []).append('sparkle_count')
-
-        if not self.sparkling:
-            status.update({'status': 'catalyst finished'})
-            status.setdefault('stop_condition', []).append('catalyst finished')
-
-        if hasattr(self, 'active_status'):
-            del self.active_status
-        status.update({'end@': time.time()})
-        return status
-
-    def execute_with_testlog(self, instance, sparkle, args, kwargs, status, contract):
-        def _freeze_value(value):
-            """
-            Creates a static snapshot of a variable.
-            Ensures dynamic objects are converted to their string representation.
-            """
-            type_name = type(value).__name__
-            if type_name == 'ttLiquid':
-                return str(value)
-
-            if isinstance(value, dict):
-                return {k: _freeze_value(v) for k, v in value.items()}
-
-            if isinstance(value, (list, tuple)):
-                return [_freeze_value(v) for v in value]
-
-            if isinstance(value, (int, float, bool, str, type(None))):
-                return value
-
-            if isinstance(value, ttLiquid):
-                return value.__str__()
-
-            try:
-                return copy.deepcopy(value)
-            except:
-                return str(value)
-
-        # 1. Determine requested probes (tonic specific OR global fallback)
-        tonic_contract = contract.get('tonics', {}).get(instance.name, {})
-        requested_probes = tonic_contract.get('probes', contract.get('probes', []))
-
-        sp_stck = ttSparkleStack()
-
-        # 2. Freeze probes BEFORE sparkle execution
-        probes_at_enter = {
-            p: _freeze_value(getattr(instance, p))
-            for p in requested_probes
-            if hasattr(instance, p)
-        }
-
-        src = sp_stck.source
-        step_status = {
-            'id': instance.id,
-            'tonic': instance.name,
-            'sparkle': sparkle.__name__,
-            'args': args,
-            'kwargs': kwargs,
-            'source': src,
-            'source_id': sp_stck.source_tonic_id,
-            'source_name': sp_stck.source_tonic_name,
-            'source_sparkle': sp_stck.source_sparkle_name,
-            'at_enter': {
-                '@': time.time(),
-                'state': instance.get_current_state_name(),
-                'life_cycle': instance.life_cycle.name,
-                'probes': probes_at_enter,
-            }
-        }
-
-        # 3. Execute the Sparkle
-        sp_stck.push(instance, sparkle.__name__)
-        instance._execute_sparkle(sparkle, *args, **kwargs)
-        sp_stck.pop()
-
-        # 4. Freeze probes AFTER sparkle execution
-        probes_at_exit = {
-            p: _freeze_value(getattr(instance, p))
-            for p in requested_probes
-            if hasattr(instance, p)
-        }
-
-        step_status.update({
-            'at_exit': {
-                '@': time.time(),
-                'state': instance.get_current_state_name(),
-                'life_cycle': instance.life_cycle.name,
-                'probes': probes_at_exit,
-                'sparkling': self.sparkling,
-            }
-        })
-        status['sparkle_trace'].append(step_status)
-
-        # 5. Evaluate stop conditions
-        just_executed = {
-            'tonic': instance.name,
-            'sparkle': sparkle.__name__
-        }
-        self._evaluate_contract(contract, status, just_executed)
-
-    def _evaluate_contract(self, contract, status, just_executed):
-        """
-        Evaluates both global legacy conditions and the new per-tonic conditions.
-        Applies an OR-logic within a single tonic (any condition met marks it as matched).
-        Ensures tonics are only counted once per distiller run.
-        """
-        if 'contract_met' in status.get('stop_condition', []):
-            return True
-
-        # --- Legacy Global Conditions ---
-        if just_executed['sparkle'] in contract.get('till_sparkle_in', []):
-            status.setdefault('stop_condition', []).append(f"sparkle_trigger: [{just_executed['sparkle']}]")
-            return True
-
-        instance = self.ledger.get_tonic_by_name(just_executed['tonic'])
-        if instance and instance.get_current_state_name() in contract.get('till_state_in', []):
-            status.setdefault('stop_condition', []).append(f"state_trigger: [{instance.get_current_state_name()}]")
-            return True
-
-        # --- New Per-Tonic Advanced Conditions ---
-        tonics_dict = contract.get('tonics', {})
-        if not tonics_dict:
-            return False
-
-        # Determine target count
-        target_count = contract.get('stop_match_count', 1)
-        if target_count == 'all':
-            target_count = len(tonics_dict)
-
-        # Retrieve or initialize the persistent details tracking before the loop
-        details = status.get('contract_details', {
-            'match_count': 0,
-            'target_count': target_count,
-            'matched_tonics': {}
-        })
-
-        new_matches_found = 0
-
-        for tonic_name, rules in tonics_dict.items():
-            # Skip if this tonic has already fulfilled its contract in a previous sparkle
-            if tonic_name in details['matched_tonics']:
-                continue
-
-            tonic = self.ledger.get_tonic_by_name(tonic_name)
-            if not tonic:
-                continue
-
-            match_reasons = []
-
-            # Condition 1: State Match
-            if 'till_state_in' in rules:
-                current_state = tonic.get_current_state_name()
-                if current_state in rules['till_state_in']:
-                    match_reasons.append(f"state: '{current_state}'")
-
-            # Condition 2: Sparkle Match
-            if 'till_sparkle_in' in rules:
-                if tonic_name == just_executed['tonic'] and just_executed['sparkle'] in rules['till_sparkle_in']:
-                    match_reasons.append(f"sparkle: '{just_executed['sparkle']}'")
-
-            # Condition 3: Probe Match
-            if 'stop_on_probe' in rules:
-                for probe_name, expected_val in rules['stop_on_probe'].items():
-                    if hasattr(tonic, probe_name) and getattr(tonic, probe_name) == expected_val:
-                        match_reasons.append(f"probe: {probe_name} == {expected_val}")
-
-            # If this tonic hit any of its rules, record it permanently
-            if match_reasons:
-                details['matched_tonics'][tonic_name] = match_reasons
-                new_matches_found += 1
-
-        # Apply the newly found matches to the persistent counter
-        details['match_count'] += new_matches_found
-        status['contract_details'] = details
-
-        # Did we reach the required number of matched tonics?
-        if details['match_count'] >= details['target_count']:
-            status.setdefault('stop_condition', []).append('contract_met')
-            return True
-
-        return False
-
-    def inject_sync_trace(self, instance, method_name, source):
-        """
-        Injects a trace entry into the log for synchronous methods like __init__.
-        """
-        if not hasattr(self, 'active_status'):
-            return
-
-        source_id = source[2] if source and len(source) > 2 else -1
-        source_name = source[0].name if source and source[0] else 'None'
-        source_sparkle = source[1] if source and len(source) > 1 else 'None'
-
-        trace_entry = {
-            'id': getattr(instance, 'id', -1),
-            'tonic': getattr(instance, 'name', 'Unknown'),
-            'sparkle': method_name,
-            'source': source,
-            'source_id': source_id,
-            'source_name': source_name,
-            'source_sparkle': source_sparkle,
-            'at_enter': {
-                '@': time.time(),
-                'state': '--',
-                'life_cycle': 'ínit',
-                'probes': {},
-            },
-            'at_exit': {
-                '@': time.time(),
-                'state': '--',
-                'life_cycle': 'init',
-                'probes': {},
-                'sparkling': getattr(self, 'sparkling', False),
-            }
-        }
-
-        self.active_status.setdefault('sparkle_trace', []).append(trace_entry)
-
-    def finish_distiller(self, timeout=0.5, contract=None):
-        for liq in list(self.ledger.tonics.values()):
-            if isinstance(liq, ttLiquid):
-                liq.finish()
-            elif isinstance(liq, self.ledger.Reservation):
-                self.ledger.unregister(liq)
-
-        stat = self.sparkle(timeout=timeout, contract=contract)
-
-        # # Forced reset of the ledger to create a new singleton when distiller is restarted.
-        # self.ledger._instance = None
-        # self.ledger._singleton_init_done = False
-        return stat
-
-    def teardown_test_environment(self):
-        """
-        Officially tears down the TaskTonic environment for unit testing.
-        It finishes the distiller, waits for background threads (like the SelectorService)
-        to cleanly exit, and performs a hard reset of the ttLedger Singleton.
-        """
-        import time
-        from TaskTonic import ttLedger
-
-        # 1. Initiate standard shutdown
-        self.finish_distiller()
-
-        # 2. Force the Ledger reset and wait for dangling threads
-        if ttLedger._instance:
-            for t in list(ttLedger._instance.tonics.values()):
-                if t and hasattr(t, 'sparkling') and t.id > 0:
-                    start_t = time.time()
-                    while t.sparkling and time.time() - start_t < 1.0:
-                        time.sleep(0.01)
-
-            # Clear out the administration
-            ttLedger._instance.records = []
-            ttLedger._instance.tonics = {}
-            ttLedger._instance.formula = None
-
-        # 3. Destroy the Singleton locks
-        ttLedger._instance = None
-        ttLedger._singleton_init_done = False
-
-    def stat_print(self, statuses, filter=None):
-        import time
-        print('=== Sparkling ==')
-
-        if isinstance(filter, int):
-            filter = [filter]
-        elif isinstance(filter, list):
-            pass
-        elif filter is None:
-            pass
-        else:
-            raise TypeError('filter is not None, a number or a list of numbers')
-
-        named_statuses = self._normalize_statuses(statuses)
-
-        for name, status in named_statuses:
-            if name:
-                print(f"--- Note: {name} ---")
-
-            for t in status.get('sparkle_trace', []):
-                if filter is None or t['id'] in filter:
-                    e = t['at_enter']
-                    x = t['at_exit']
-                    ts = e['@']
-                    te = x['@']
-                    l_ts = f'{time.strftime("%H%M%S", time.localtime(ts))}.{int((ts - int(ts)) * 1000):03d}'
-                    l_te = f'{time.strftime("%H%M%S", time.localtime(te))}.{int((te - int(te)) * 1000):03d}'
-                    l_duration = f'{(te - ts):2.3f}'
-                    s = t['source']
-                    src = (s[0].name if s[0] else 'None') + '.' + s[1]
-
-                    print(
-                        f"{t['id']:03d} - {t['tonic']}.{t['sparkle']} ( {t.get('args', [])}, {t.get('kwargs', {})} ) <-- {src}\n"
-                        f"   at enter                                 at exit\n"
-                        f"   {l_ts}                               {l_te}                               < {l_duration}s\n"
-                        f"   {e['state']:.<40} {x['state']:.<40} < state"
-                    )
-                    pe = e.get('probes', {})
-                    px = x.get('probes', {})
-                    p = sorted(set(pe.keys()) | set(px.keys()))
-                    for key in p:
-                        print(f"   {str(pe.get(key, '-')):.<40} {str(px.get(key, '-')):.<40} < {key}")
-                    print()
-
-            dur = status.get("end@", 0) - status.get("start@", 0)
-            print(
-                f'>> stopped : {status.get("stop_condition", [])}, duration {dur:2.03f}s, Catalyst Status {status.get("status", "unknown")}')
-
-    # =========================================================================
-    # Markdown Report Generator API
-    # =========================================================================
-
-    def _normalize_statuses(self, statuses):
-        """
-        Normalizes input to a list of tuples: [(name_or_note, status_dict), ...]
-        Handles:
-        - Single status dictionary
-        - List/Tuple of status dictionaries
-        - Dictionary mapping names/notes to status dictionaries
-        - Single tuple (name_or_note, status_dictionary)
-        - List/Tuple of tuples [(name, dict), (name, dict)]
-        """
-        if isinstance(statuses, dict):
-            if 'sparkle_trace' in statuses and 'status' in statuses:
-                return [(None, statuses)]
-            return list(statuses.items())
-
-        elif isinstance(statuses, (list, tuple)):
-            if not statuses:
-                return []
-
-            # Check if it is a single (name, trace) tuple directly passed
-            if len(statuses) == 2 and (isinstance(statuses[0], str) or statuses[0] is None):
-                if isinstance(statuses[1], dict) and 'sparkle_trace' in statuses[1]:
-                    return [statuses]
-
-            # Check if it is a sequence of tuples
-            if isinstance(statuses[0], tuple):
-                return list(statuses)
-
-            # Otherwise, treat as a flat sequence of trace dictionaries
-            return [(None, s) for s in statuses]
-
-        return [(None, statuses)]
-    def md_create(self, title="TaskTonic Distiller Report"):
-        """Initializes a new markdown report."""
-        self._md_document = [f"# {title}", ""]
-
-    def md_add_txt(self, text):
-        """Appends plain text or custom markdown to the report."""
-        self._md_document.extend([text, ""])
-
-    def md_add_ledger(self):
-        """Appends the current state of the ledger as a code block."""
-        dump = self.ledger.sdump()
-        self._md_document.extend(["### Ledger Dump", "````text", dump, "````", ""])
-
-    def md_add_mermaid_flow(self, statuses, test_names=None):
-        """
-        Generates a Mermaid sequence diagram based on the provided status log(s).
-        Allows passing a list of tuples `[(note, status), ...]` to annotate the flow.
-        """
-        named_statuses = self._normalize_statuses(statuses)
-        self._md_document.extend(["### Execution Flow", "````mermaid", "sequenceDiagram", "    autonumber"])
-
-        participants = {}
-        for name, status in named_statuses:
-            for trace in status.get('sparkle_trace', []):
-                participants[trace['id']] = trace['tonic']
-                src_obj = trace['source'][0]
-
-                if src_obj:
-                    participants[trace['source_id']] = trace['source_name']
-
-        self._md_document.append('    actor Tester as Tester')
-        for key in sorted(participants.keys()):
-            participant_name = participants[key]
-            safe_alias = participant_name.replace(".", "_").replace(" ", "_")
-            self._md_document.append(f'    participant {safe_alias} as {participant_name}')
-
-        self._md_document.append("")
-
-        # Create a valid Mermaid span (first actor, last actor) instead of a full list
-        all_aliases = ["Tester"]
-        for k in sorted(participants.keys()):
-            all_aliases.append(participants[k].replace(".", "_").replace(" ", "_"))
-
-        if len(all_aliases) > 1:
-            span_str = f"{all_aliases[0]}, {all_aliases[-1]}"
-        else:
-            span_str = all_aliases[0]
-
-        if test_names:
-            if not isinstance(test_names, list):
-                test_names = [test_names]
-            for test_name in test_names:
-                self._md_document.append(f"    Note over {span_str}: {test_name}")
-            self._md_document.append("")
-
-        for note_name, status in named_statuses:
-            if note_name:
-                self._md_document.append(f"    Note over {span_str}: {note_name}")
-                self._md_document.append("")
-
-            for trace in status.get('sparkle_trace', []):
-                target_alias = trace['tonic'].replace(".", "_").replace(" ", "_")
-                src_obj = trace['source'][0]
-
-                if src_obj:
-                    src_alias = src_obj.name.replace(".", "_").replace(" ", "_")
-                else:
-                    src_alias = "Tester"
-
-                sparkle_name = trace['sparkle']
-                self._md_document.append(f"    {src_alias}->>{target_alias}: {sparkle_name}")
-
-                note = ""
-
-                state_in = trace['at_enter']['state']
-                state_out = trace['at_exit']['state']
-
-                if state_in != state_out:
-                    note += f"state: {state_in} -> {state_out}<br>"
-
-                probes_in = trace['at_enter'].get('probes', {})
-                probes_out = trace['at_exit'].get('probes', {})
-                for probe_key in set(probes_in.keys()).union(probes_out.keys()):
-                    val_in = probes_in.get(probe_key)
-                    val_out = probes_out.get(probe_key)
-                    if val_in != val_out:
-                        note += f"{probe_key}: {val_in} -> {val_out}<br>"
-
-                if note:
-                    self._md_document.append(f"    note over {target_alias}: {note[:-4]}")
-
-        self._md_document.extend(["````", ""])
-
-    def md_add_trace_table(self, statuses):
-        """
-        Generates a detailed table of the sparkle trace log from multiple statuses.
-        Includes relative execution time and life cycle changes.
-        """
-        named_statuses = self._normalize_statuses(statuses)
-        self._md_document.extend([
-            "### Sparkle Trace Log",
-            "| Time | ID | Tonic | Sparkle | Source | State (In &rarr; Out) | Life Cycle (In &rarr; Out) | Duration |",
-            "|---|---|---|---|---|---|---|---|"
-        ])
-
-        start_time = None
-        for name, status in named_statuses:
-            if start_time is None:
-                start_time = self.ledger.formula.get('tasktonic/project/started@', 0)
-
-            for trace in status.get('sparkle_trace', []):
-                t_id = f"{trace['id']:03d}"
-                tonic = trace['tonic']
-                sparkle = trace['sparkle']
-                src_obj = trace['source'][0]
-
-                if src_obj:
-                    src_str = f"{src_obj.name}.{trace['source'][1]}"
-                else:
-                    src_str = "TestCode"
-
-                time_in = trace['at_enter']['@']
-                relative_time = time_in - start_time
-                time_str = f"+{relative_time:.3f}s"
-
-                state_in = trace['at_enter']['state']
-                state_out = trace['at_exit']['state']
-
-                lc_in = trace['at_enter'].get('life_cycle', '-')
-                lc_out = trace['at_exit'].get('life_cycle', '-')
-
-                duration = trace['at_exit']['@'] - trace['at_enter']['@']
-
-                row = (
-                    f"| {time_str} | {t_id} | {tonic} | {sparkle} | {src_str} | "
-                    f"{state_in} &rarr; {state_out} | {lc_in} &rarr; {lc_out} | {duration:.4f}s |"
-                )
-                self._md_document.append(row)
-
-        self._md_document.append("")
-
-        if named_statuses:
-            last_status = named_statuses[-1][1]
-            stop_conditions = ", ".join(last_status.get('stop_condition', []))
-            self._md_document.extend([f"**Stop Conditions Met:** `{stop_conditions}`", ""])
-
-    def md_add_contract_details(self, statuses):
-        """Appends a table showing the evaluated contract stop conditions per tonic."""
-        named_statuses = self._normalize_statuses(statuses)
-
-        if not named_statuses:
-            return
-
-        last_status = named_statuses[-1][1]
-        details = last_status.get('contract_details')
-        if not details:
-            return
-
-        self._md_document.extend([
-            "### Contract Evaluation Details",
-            f"**Match Count:** {details.get('match_count', 0)} / {details.get('target_count', 'All')}",
-            "",
-            "| Tonic | Matched Reasons |",
-            "|---|---|"
-        ])
-
-        for tonic, reasons in details.get('matched_tonics', {}).items():
-            reasons_str = ", ".join(reasons)
-            self._md_document.append(f"| {tonic} | {reasons_str} |")
-
-        self._md_document.append("")
-
-    def md_add_performance_top(self, statuses, top_n=5):
-        """Appends a table of the slowest sparkles across all provided statuses."""
-        named_statuses = self._normalize_statuses(statuses)
-        timed_traces = []
-
-        for name, status in named_statuses:
-            for trace in status.get('sparkle_trace', []):
-                duration = trace['at_exit']['@'] - trace['at_enter']['@']
-                timed_traces.append((duration, trace))
-
-        if not timed_traces:
-            return
-
-        timed_traces.sort(key=lambda x: x[0], reverse=True)
-        top_traces = timed_traces[:top_n]
-
-        self._md_document.extend([
-            f"### Performance: Top {top_n} Slowest Sparkles",
-            "| Duration | Tonic | Sparkle |",
-            "|---|---|---|"
-        ])
-
-        for duration, trace in top_traces:
-            self._md_document.append(f"| {duration:.4f}s | {trace['tonic']} | {trace['sparkle']} |")
-
-        self._md_document.append("")
-
-    def md_add_probe_history(self, statuses, sort_by_tonic=False, filter_tonics=None):
-        """
-        Appends a table showing the mutations of tracked probes during execution.
-        Supports time tracking, sorting, and filtering by tonic name.
-        """
-        named_statuses = self._normalize_statuses(statuses)
-        self._md_document.extend([
-            "### Probe Mutations",
-            "| Time | Tonic | Sparkle | Probe | Old Value | New Value |",
-            "|---|---|---|---|---|---|"
-        ])
-
-        if filter_tonics and not isinstance(filter_tonics, list):
-            filter_tonics = [filter_tonics]
-
-        mutations = []
-        start_time = None
-
-        for name, status in named_statuses:
-            if start_time is None:
-                start_time = status.get('start@', 0.0)
-
-            for trace in status.get('sparkle_trace', []):
-                tonic_name = trace['tonic']
-
-                if filter_tonics:
-                    if tonic_name not in filter_tonics:
-                        continue
-
-                probes_in = trace['at_enter'].get('probes', {})
-                probes_out = trace['at_exit'].get('probes', {})
-
-                time_in = trace['at_enter']['@']
-                relative_time = time_in - start_time
-
-                for probe_key in set(probes_in.keys()).union(probes_out.keys()):
-                    val_in = probes_in.get(probe_key)
-                    val_out = probes_out.get(probe_key)
-
-                    if val_in != val_out:
-                        mutations.append({
-                            'time': relative_time,
-                            'tonic': tonic_name,
-                            'sparkle': trace['sparkle'],
-                            'probe': probe_key,
-                            'val_in': val_in,
-                            'val_out': val_out
-                        })
-
-        if sort_by_tonic:
-            mutations.sort(key=lambda x: (x['tonic'], x['time']))
-
-        if mutations:
-            for m in mutations:
-                time_str = f"+{m['time']:.3f}s"
-                row = (
-                    f"| {time_str} | {m['tonic']} | {m['sparkle']} | "
-                    f"{m['probe']} | `{m['val_in']}` | `{m['val_out']}` |"
-                )
-                self._md_document.append(row)
-        else:
-            self._md_document.append("| - | - | - | No probe mutations detected | - | - |")
-
-        self._md_document.append("")
-
-    def md_get_output(self):
-        """Returns the fully compiled markdown document as a string."""
-        return "\n".join(getattr(self, '_md_document', ["*No markdown generated.*"]))
-
-    def md_save_to_file(self, filepath):
-        """Convenience method to save the markdown directly to a file."""
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(self.md_get_output())
-```
-
-## `File: TaskTonic/ttTonicStore/ttPyside6Ui.py`
-```python
-# ttPyside6Ui.py
-import sys, queue, time
-from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import QObject, QEvent, QCoreApplication, QTimer
-
-from .. import ttSparkleStack
-from ..ttCatalyst import ttCatalyst
-from .ttPysideWidget import ttPysideMeta
-
-
-class SparkleEvent(QEvent):
-    EVENT_TYPE = QEvent.Type(QEvent.registerEventType())
-
-    def __init__(self, payload):
-        super().__init__(SparkleEvent.EVENT_TYPE)
-        self.payload = payload
-
-
-class PysideQueue(queue.SimpleQueue):
-    def __init__(self, catalyst_ui):
-        super().__init__()
-        self.catalyst_ui = catalyst_ui
-
-    def put(self, item, block=True, timeout=None):
-        super().put(item, block, timeout)
-        event = SparkleEvent(item)
-        QCoreApplication.postEvent(self.catalyst_ui, event)
-
-
-class ttPyside6Ui(ttCatalyst, QObject, metaclass=ttPysideMeta):
-    def __init__(self, name=None, app_args=None):
-        ttCatalyst.__init__(self, name=name)
-        QObject.__init__(self)
-        if QApplication.instance():
-            self.app = QApplication.instance()
-        else:
-            self.app = QApplication(app_args or sys.argv)
-
-        self._heartbeat_timer = QTimer(self)
-        self._heartbeat_timer.setSingleShot(True)
-        self._heartbeat_timer.timeout.connect(self._on_qt_timer_timeout)
-
-    def new_catalyst_queue(self):
-        return PysideQueue(catalyst_ui=self)
-
-    def start_sparkling(self):
-        if self.id != 0:
-            raise RuntimeError(f'{self.__class__.__name__} must be a main catalyst (id==0)')
-
-        self._schedule_next_timer()
-        ttSparkleStack().catalyst = self
-
-        self.app.exec()
-        super().sparkle()  # finish last TaskTonic calls (if any) after ui ended
-
-    def customEvent(self, event):
-        if event.type() == SparkleEvent.EVENT_TYPE:
-            sp_stck = ttSparkleStack()
-            try:
-                item = self.catalyst_queue.get_nowait()
-                instance, sparkle, args, kwargs, sp_stck.source = item
-                sp_name = sparkle.__name__
-                sp_stck.push(instance, sp_name)
-                instance._execute_sparkle(sparkle, *args, **kwargs)
-                sp_stck.pop()
-
-                sp_stck.source = (instance, sp_name)
-                self._process_extra_sparkles()
-
-            except queue.Empty:
-                # Idle moment: queue is empty, so we perform exactly 1 cleanup chunk
-                if self.ledger.cleanup_pending():
-                    self.ledger.do_cleanup()
-            except RuntimeError as e:
-                # Vangt "Internal C++ object already deleted" veilig op
-                # en voorkomt dat de hele Catalyst queue vastloopt!
-                print(f"[ttPyside6Ui] Warning: Ignored execution on deleted widget: {e}")
-            except Exception as e:
-                # Verkeerde Python string-raise gerepareerd
-                raise RuntimeError(f"[ttPyside6Ui] Critical TaskTonic Error: {e}")
-            finally:
-                self._schedule_next_timer()
-            event.accept()
-        else:
-            super().customEvent(event)
-
-    def _process_extra_sparkles(self):
-        sp_stck = ttSparkleStack()
-        while self.extra_sparkles:
-            payload = self.extra_sparkles.pop(0)
-            instance, sparkle, args, kwargs = payload
-            sp_stck.push(instance, sparkle.__name__)
-            instance._execute_sparkle(sparkle, *args, **kwargs)
-            sp_stck.pop()
-
-    def _schedule_next_timer(self):
-        reference = time.time()
-        next_timer_expire = 0.0
-        while next_timer_expire == 0.0:
-            next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60
-
-        # Yield to Qt event loop, but force a fast wakeup if cleanup is pending
-        if self.ledger.cleanup_pending():
-            next_timer_expire = min(next_timer_expire, 0.001)
-
-        self._heartbeat_timer.stop()
-
-        if next_timer_expire > 0.0:
-            ms = max(0, int(next_timer_expire * 1000))
-            self._heartbeat_timer.start(ms)
-
-    def _on_qt_timer_timeout(self):
-        # Kickstart a cleanup cycle if needed when a timer expires
-        if self.catalyst_queue.empty() and self.ledger.cleanup_pending():
-            QCoreApplication.postEvent(self, SparkleEvent(None))
-
-        self._schedule_next_timer()
-```
-
-## `File: TaskTonic/ttTonicStore/ttPysideWidget.py`
-```python
-import re
-from PySide6.QtWidgets import QWidget, QMainWindow
-from PySide6.QtCore import QObject, Qt
-
-from .. import ttLedger, ttSparkleStack
-from ..ttLiquid import __ttLiquidMeta
-from ..ttTonic import ttTonic
-
-# Dynamische resolutie van de Qt Metaclass
-PySideMeta = type(QObject)
-
-
-class ttPysideMeta(__ttLiquidMeta, PySideMeta):
-    """
-    Lost het metaclass conflict op tussen TaskTonic (ttEssence) en PySide6 (QObject).
-    """
-    pass
-
-class ttPysideMixin:
-    """
-    Voegt de 'ttqt' functionaliteit toe aan widgets.
-    """
-
-    def _get_custom_prefixes(self):
-        """
-        Hook voor ttTonic. Retourneert onze prefix en de binder methode.
-        """
-        # We gebruiken de SmartPrefix om compatibel te zijn met de logica in ttTonic
-        return {'ttqt': self._bind_qt_event}
-
-    def _bind_qt_event(self, prefix, sparkle_name):
-        """
-        Deze methode wordt door ttTonic aangeroepen voor elke gevonden 'ttqt' method.
-        sparkle_name is de naam van de 'interface method' (bijv. ttqt__btn__clicked)
-        die ttTonic al heeft omgezet naar een queue-wrapper.
-        """
-        # 1. Parse de naam: ttqt__(widget)__(signaal)
-        # We halen 'ttqt__' eraf.
-        base_name = sparkle_name[6:]  # len('ttqt__') == 6
-
-        # We zoeken de LAATSTE dubbele underscore om widget en signaal te scheiden.
-        # Dit staat toe dat widget namen zelf dubbele underscores bevatten (bv. self.main__btn).
-        if "__" not in base_name:
-            raise RuntimeError(f"Invalid naming for sparkle '{sparkle_name}'. Expected ttqt__widget__signal.")
-
-        w_name, s_name = base_name.rsplit("__", 1)
-
-        # 2. Vind het widget
-        if not hasattr(self, w_name):
-            # Dit kan gebeuren als de UI nog niet is opgebouwd bij init.
-            # Zorg dat setup_ui() wordt aangeroepen vòòr super().__init__().
-            raise RuntimeError(f"Widget '{w_name}' not found during binding of '{sparkle_name}'.")
-
-        widget = getattr(self, w_name)
-
-        # 3. Vind het signaal
-        if not hasattr(widget, s_name):
-            raise RuntimeError(f"Error: Signal '{s_name}' not found on '{w_name}'.")
-
-        signal = getattr(widget, s_name)
-
-        # 4. Haal de wrapper op die ttTonic heeft gemaakt
-        # Deze wrapper zet de taak op de queue.
-        tonic_wrapper = getattr(self, sparkle_name)
-
-        # 5. Verbinden!
-        try:
-            signal.connect(tonic_wrapper)
-        except Exception as e:
-            raise RuntimeError(f"[ttPyside] Failed to connect {sparkle_name}: {e}")
-
-
-class ttPysideWidget(ttPysideMixin, QWidget, ttTonic, metaclass=ttPysideMeta):
-    def __init__(self, parent=None, **kwargs):
-        ttTonic.__init__(self, **kwargs)
-
-        qt_parent = parent
-        tt_context = ttSparkleStack().get_tonic()
-        if qt_parent is None and isinstance(tt_context, QWidget):
-            qt_parent = tt_context
-
-        QWidget.__init__(self, qt_parent)
-        self.setup_ui()
-
-    def setup_ui(self):
-        pass
-
-    def closeEvent(self, event):
-        if self.life_cycle.isfinishing():
-            event.accept()
-        else:
-            event.ignore()
-            self.finish()
-
-    def ttse__on_finished(self):
-        # self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.deleteLater()
-
-
-class ttPysideWindow(ttPysideMixin, QMainWindow, ttTonic, metaclass=ttPysideMeta):
-    def __init__(self, parent=None, **kwargs):
-        ttTonic.__init__(self, **kwargs)
-
-        qt_parent = parent
-        tt_base = self.base
-
-        if qt_parent is None and isinstance(tt_base, QWidget):
-            qt_parent = tt_base
-
-        QMainWindow.__init__(self, qt_parent)
-
-    def closeEvent(self, event):
-        if self.life_cycle.isfinishing():
-            event.accept()
-        else:
-            event.ignore()
-            self.ttse__on_close_event()
-
-    def ttse__on_close_event(self):
-        self.ttsc__finish()
-
-    def ttse__on_finished(self):
-        # self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.close()
-```
-
-## `File: TaskTonic/ttTonicStore/ttStore.py`
-```python
-# ------------------------------------------------------------------------------
-# Class: ttStore (TaskTonic Service Wrapper)
-# ------------------------------------------------------------------------------
-
-from TaskTonic import ttTonic, ttTimerSingleShot
-from ..internals.Store import Store, Item
-
-class ttStore(ttTonic, Store):
-    """
-    TaskTonic specific wrapper that integrates Store with the Ledger.
-    Defined as a Singleton Service via _tt_is_service.
-    """
-
-    # Determines service name in ttEssenceMeta logic
-    _tt_is_service = True
-
-    def __init__(self, *args, **kwargs):
-        ttTonic.__init__(self, *args, **kwargs)
-        Store.__init__(self)
-
-    def _init_service(self, *args, **kwargs):
-        """Called every time the service is requested/accessed via ledger."""
-        pass
-
-    def ttse__on_remove_service_base(self, base):
-        if base:
-            self.unsubscribe(base)
-
-```
-
-## `File: TaskTonic/ttTonicStore/ttTimerScheduled.py`
-```python
-import time
-import calendar as cal
-import bisect
-from TaskTonic.ttTimer import ttTimer
-
-
-def stime(t):
-    tm = time.localtime(t)
-    return f'{ttTimerScheduled.days[tm.tm_wday + 7]} {tm.tm_year:04d}-{tm.tm_mon:02d}-{tm.tm_mday:02d} ' \
-           f'{tm.tm_hour:02}:{tm.tm_min:02}:{tm.tm_sec:02}'
-
-
-class ttTimerScheduled(ttTimer):
-    months = [
-        "january", "february", "march", "april", "may", "june",
-        "july", "august", "september", "october", "november", "december",
-
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"
-    ]
-    days = [
-        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-        "mon", "tue", "wed", "thu", "fri", "sat", "sun"
-    ]
-
-    def __init__(self, name=None,
-                 month=None, week=None, day=None, in_week=None, hour=None, minute=None, second=None,
-                 time_str=None, t_units=3, sparkle_back=None):
-        super().__init__(name=name, sparkle_back=sparkle_back)
-        if month is not None or week is not None:  # year period
-            self._month = None
-            self._week = None
-            if isinstance(month, int):
-                if week is not None:
-                    raise ValueError(f'Both month and week given')
-                if month < 1 or month > 12:
-                    raise ValueError(f'Invalid month (1..12) "{month}"')
-                self._month = month
-            elif isinstance(month, str):
-                if week is not None:
-                    raise ValueError(f'Both month and week given')
-                month = month.strip().lower()
-                if month in self.months:
-                    self._month = self.months.index(month) % 12 + 1
-                else:
-                    raise ValueError(f'Invalid day "{month}"')
-            elif isinstance(week, int):
-                if month is not None:
-                    raise ValueError(f'Both month and week given')
-                if week < 1 or week > 53:
-                    raise ValueError(f'Invalid week (1..53) "{month}"')
-                self._week = week
-
-            else:
-                raise ValueError(f'Invalid month or week "{month}" - "{week}"')
-
-        if day is not None:
-            self._day = None
-            self._in_week = None
-            if isinstance(day, int):
-                self._day = day
-                if day < -31 or day > 31:
-                    raise ValueError(f'Invalid day (1..31 or -1..-31) "{day}"')
-            elif isinstance(day, str):
-                day = day.strip().lower()
-                if day in self.days:
-                    self._day = self.days.index(day) % 7
-                    if in_week is None:
-                        in_week = 1  # default when day name given
-                else:
-                    raise ValueError(f'Invalid day "{day}"')
-            else:
-                raise ValueError(f'Invalid day "{day}"')
-            if in_week is not None:
-                self._in_week = in_week
-                if self._day > 6:
-                    raise ValueError(f'Invalid day (0..6 when in_week given) "{day}"')
-
-        if isinstance(hour, int):
-            if t_units < 3:
-                raise ValueError(f'to many time elements hour:00:00')
-            self._hour = hour
-            self._minute = 0
-            self._second = 0
-        elif hour is not None:
-            raise ValueError(f'hour must be an integer')
-
-        if isinstance(minute, int):
-            if t_units < 2:
-                raise ValueError(f'to many time elements minute:00')
-            self._minute = minute
-            self._second = 0
-        elif minute is not None:
-            raise ValueError(f'minute must be an integer')
-
-        if isinstance(second, (int, float)):
-            self._second = second
-        elif second is not None:
-            raise ValueError(f'second must be an integer or float')
-        if isinstance(time_str, str):
-            tu = time_str.split(':')
-            try:
-                tl = [int(u) for u in tu]
-                while len(tl) < t_units:
-                    tl.append(0)
-                if len(tl) > t_units:
-                    raise ValueError(f'to many time elements "{time_str}"')
-                if len(tl) == 1:
-                    self._second = tl[0]
-                elif len(tl) == 2:
-                    self._minute, self._second = tl
-                elif len(tl) == 3:
-                    self._hour, self._minute, self._second = tl
-
-            except ValueError as e:
-                raise ValueError(f'Invalid time_str "{e}"')
-        elif time_str is not None:
-            raise ValueError(f'time_str must be an string')
-        self.start()
-
-    def __str__(self):
-        s = (self.__class__.__name__[:20]).ljust(21)
-        if hasattr(self, "_month") and self._month is not None:
-            s += self.months[self._month - 1]
-            if hasattr(self, "_in_week") and self._in_week is not None:
-                s += f', {self.days[self._day]} {self._in_week}'
-            else:
-                s += " " + str(self._day)
-        elif hasattr(self, "_week") and self._week is not None:
-            s += "week " + str(self._week) + ", " + self.days[self._day]
-        elif hasattr(self, "_day") and self._day is not None:
-            if self._in_week is not None:
-                s += f'{self.days[self._day]}{f", {self._in_week}" if self._in_week > 0 else ""}'
-            else:
-                s += "day " + str(self._day)
-        s = s.ljust(45)
-        s += f'{self._hour:02}:' if hasattr(self, "_hour") else "   "
-        s += f'{self._minute:02}:' if hasattr(self, "_minute") else "   "
-        s += f'{self._second:02}' if hasattr(self, "_second") else "  "
-        s += f',  expires @ {stime(self.expire) if self.expire >=0 else "-1"}'
-
-        return s
-
-    def reload_on_expire(self, reference_time):
-        self.catalyst.timers.remove(self)
-        self.next_trigger(reference_time)
-        bisect.insort(self.catalyst.timers, self)
-
-
-    def start(self):
-        if self.id == -1: raise RuntimeError(f'Cannot start a finished timer')
-        if self.expire == -1:
-            self.expire = 0
-            n = time.time()
-            self.next_trigger(n)
-            if self.expire <= n:  # after first time initialisation expire time can buy in the past; recalculate
-                self.next_trigger(n)
-            bisect.insort(self.catalyst.timers, self)
-        else:
-            raise RuntimeError(f"Can't start a running timer ({self})")
-        return self
-
-    def restart(self):
-        if self.expire == -1:
-            self.start()
-
-    def next_trigger(self, now):
-        raise RuntimeError('next_trigger must be overridden')
-
-    def ts_replace(self, ts, year=None, month=None, day=None, hour=None, minute=None, second=None):
-        return time.struct_time((ts.tm_year if year is None else year,
-                                 ts.tm_mon if month is None else month,
-                                 ts.tm_mday if day is None else day,
-                                 ts.tm_hour if hour is None else hour,
-                                 ts.tm_min if minute is None else minute,
-                                 ts.tm_sec if second is None else second, -1, -1, -1))
-
-    def ts_add_time(self, ts, week=0, day=0, hour=0, minute=0, second=0):
-        return time.localtime(time.mktime(ts) + week * 604800 + day * 86400 + hour * 3600 + minute * 60 + second)
-
-
-class ttTimerEveryYear(ttTimerScheduled):
-    def __init__(self, name=None,
-                 month=None, week=None, day=None, in_week=None, hour=0, minute=0, second=0,
-                 time_str=None, sparkle_back=None):
-        super().__init__(name=name,
-                         month=month, week=week, day=day, in_week=in_week, hour=hour, minute=minute, second=second,
-                         time_str=time_str, sparkle_back=sparkle_back)
-
-    def next_trigger(self, now):
-        m = 1 if self._month is None else self._month
-        if self.expire == 0:
-            n = time.localtime(now)
-            t = time.struct_time((n.tm_year, m, 1, self._hour, self._minute, self._second, -1, -1, -1))
-        else:
-            t = time.localtime(
-                self.expire +
-                (0 if self._month is not None else
-                 (((7 * 24 * 3600) if self._week == 1 else 0) - ((14 * 24 * 3600) if self._week >= 52 else 0)))
-            )
-            t = self.ts_replace(t, year=t.tm_year + 1, month=m, day=1)
-        first_day, days_in_month = cal.monthrange(t.tm_year, t.tm_mon)
-
-        if self._month is None:  # by week
-            t = self.ts_add_time(t, week=self._week - 1, day=self._day + 3 - (first_day + 3) % 7)
-            t = self.ts_replace(t, hour=self._hour, minute=self._minute, second=self._second)
-
-        else:  # by month
-            if self._in_week is None:  # day in month
-                if self._day > 0:
-                    t = self.ts_replace(t, day=min(days_in_month, self._day))
-                else:
-                    t = self.ts_replace(t, day=max(1, days_in_month + self._day + 1))
-            else:  # weekday
-                wday_first_in_month = 1 + (7 + self._day - first_day) % 7
-                wday_last_in_month = wday_first_in_month + (days_in_month - wday_first_in_month) // 7 * 7
-                if self._in_week > 0:
-                    t = self.ts_replace(t, day=min(wday_last_in_month, wday_first_in_month + (self._in_week - 1) * 7),
-                                        hour=self._hour)
-                else:
-                    t = self.ts_replace(t, day=max(wday_first_in_month, wday_last_in_month - (-self._in_week - 1) * 7),
-                                        hour=self._hour)
-        self.expire = time.mktime(t)
-
-
-class ttTimerEveryMonth(ttTimerScheduled):
-    def __init__(self, name=None,
-                 day=None, in_week=None, hour=0, minute=0, second=0,
-                 time_str=None, sparkle_back=None):
-        super().__init__(name=name,
-                         month=None, week=None, day=day, in_week=in_week, hour=hour, minute=minute, second=second,
-                         time_str=time_str, sparkle_back=sparkle_back)
-
-    def next_trigger(self, now):
-        if self.expire == 0:
-            n = time.localtime(now)
-            t = time.struct_time((n.tm_year, n.tm_mon, 1, self._hour, self._minute, self._second, -1, -1, -1))
-        else:
-            t = time.localtime(self.expire + 31 * 86400)  # next month
-            t = self.ts_replace(t, day=1, hour=self._hour, minute=self._minute, second=self._second)
-        first_day, days_in_month = cal.monthrange(t.tm_year, t.tm_mon)
-
-        if self._in_week is None:  # day in month
-            if self._day > 0:
-                t = self.ts_replace(t, day=min(days_in_month, self._day))
-            else:
-                t = self.ts_replace(t, day=max(1, days_in_month + self._day + 1))
-        else:  # weekday
-            wday_first_in_month = 1 + (7 + self._day - first_day) % 7
-            wday_last_in_month = wday_first_in_month + (days_in_month - wday_first_in_month) // 7 * 7
-            if self._in_week > 0:
-                t = self.ts_replace(t, day=min(wday_last_in_month, wday_first_in_month + (self._in_week - 1) * 7),
-                                    hour=self._hour)
-            else:
-                t = self.ts_replace(t, day=max(wday_first_in_month, wday_last_in_month - (-self._in_week - 1) * 7),
-                                    hour=self._hour)
-
-        self.expire = time.mktime(t)
-
-
-class ttTimerEveryWeek(ttTimerScheduled):
-    def __init__(self, name=None,
-                 day=None, hour=0, minute=0, second=0,
-                 time_str=None, sparkle_back=None):
-        super().__init__(name=name,
-                         month=None, week=None, day=day, in_week=0, hour=hour, minute=minute, second=second,
-                         time_str=time_str, sparkle_back=sparkle_back)
-
-    def next_trigger(self, now):
-        if self.expire > 0:
-            self.expire = time.mktime(self.ts_replace(time.localtime(self.expire + 604800), hour=self._hour))
-        else:
-            n = time.localtime(now)
-            t = time.localtime(now + (7 + self._day - n.tm_wday) % 7 * 86400)
-            t = self.ts_replace(t, hour=self._hour, minute=self._minute, second=self._second)
-            self.expire = time.mktime(t)
-
-
-class ttTimerEveryDay(ttTimerScheduled):
-    def __init__(self, name=None,
-                 hour=0, minute=0, second=0,
-                 time_str=None, sparkle_back=None):
-        super().__init__(name=name,
-                         month=None, week=None, day=None, in_week=None, hour=hour, minute=minute, second=second,
-                         time_str=time_str, sparkle_back=sparkle_back)
-
-    def next_trigger(self, now):
-        if self.expire > 0:
-            self.expire = time.mktime(self.ts_replace(time.localtime(self.expire + 86400), hour=self._hour))
-        else:
-            n = time.localtime(now)
-            t = self.ts_replace(n, hour=self._hour, minute=self._minute, second=self._second)
-            self.expire = time.mktime(t)
-
-
-class ttTimerEveryHour(ttTimerScheduled):
-    def __init__(self, name=None,
-                 minute=0, second=0,
-                 time_str=None, sparkle_back=None):
-        super().__init__(name=name,
-                         month=None, week=None, day=None, in_week=None, hour=None, minute=minute, second=second,
-                         time_str=time_str, t_units=2, sparkle_back=sparkle_back)
-
-    def next_trigger(self, now):
-        if self.expire > 0:
-            self.expire += 3600
-        else:
-            self.expire = now // 3600 * 3600 + self._minute * 60 + self._second
-
-
-class ttTimerEveryMinute(ttTimerScheduled):
-    def __init__(self, name=None,
-                 second=0,
-                 time_str=None, sparkle_back=None):
-        super().__init__(name=name,
-                         month=None, week=None, day=None, in_week=None, hour=None, minute=None, second=second,
-                         time_str=time_str, t_units=1, sparkle_back=sparkle_back)
-
-    def next_trigger(self, now):
-        if self.expire > 0:
-            self.expire += 60
-        else:
-            self.expire = now // 60 * 60 + self._second
-```
-
-## `File: TaskTonic/ttTonicStore/ttTkinterUi.py`
-```python
-import os
-import sys
-
-# Re-route the Tcl/Tk libraries to the base Python installation
-base_prefix = getattr(sys, "base_prefix", sys.prefix)
-os.environ['TCL_LIBRARY'] = os.path.join(base_prefix, 'tcl', 'tcl8.6')
-os.environ['TK_LIBRARY'] = os.path.join(base_prefix, 'tcl', 'tk8.6')
-
-import tkinter as tk
-import queue
-import time
-from .. import ttSparkleStack
-from ..ttCatalyst import ttCatalyst
-
-
-class TkinterQueue(queue.SimpleQueue):
-    def __init__(self, catalyst_ui):
-        super().__init__()
-        self.catalyst_ui = catalyst_ui
-        self.root = catalyst_ui.root
-
-    def put(self, item, block=True, timeout=None):
-        super().put(item, block, timeout)
-        # Genereer een thread-safe virtueel event om de mainloop te triggeren
-        self.root.event_generate("<<SparkleEvent>>", when="tail")
-
-
-class ttTkinterUi(ttCatalyst):
-    def __init__(self, name=None):
-        self.root = tk.Tk()
-        super().__init__(name=name)
-
-        # Koppel het virtuele event aan de custom Sparkle verwerker
-        self.root.bind("<<SparkleEvent>>", self.customEvent)
-        self._timer_id = None
-
-    def new_catalyst_queue(self):
-        return TkinterQueue(catalyst_ui=self)
-
-    def start_sparkling(self):
-        if self.id != 0:
-            raise RuntimeError(f'{self.__class__.__name__} must be a main catalyst (id==0)')
-
-        self._schedule_next_timer()
-        ttSparkleStack().catalyst = self
-
-        self.root.mainloop()
-        super().sparkle()  # Verwerk overgebleven TaskTonic calls als het scherm sluit
-
-    def customEvent(self, event=None):
-        sp_stck = ttSparkleStack()
-        try:
-            item = self.catalyst_queue.get_nowait()
-            instance, sparkle, args, kwargs, sp_stck.source = item
-            sp_name = sparkle.__name__
-
-            sp_stck.push(instance, sp_name)
-            instance._execute_sparkle(sparkle, *args, **kwargs)
-            sp_stck.pop()
-
-            sp_stck.source = (instance, sp_name)
-            self._process_extra_sparkles()
-
-        except queue.Empty:
-            pass
-        except Exception as e:
-            print(f"[ttTkinterUi] Error: {e}")
-        finally:
-            self._schedule_next_timer()
-
-    def _process_extra_sparkles(self):
-        sp_stck = ttSparkleStack()
-        while self.extra_sparkles:
-            payload = self.extra_sparkles.pop(0)
-            instance, sparkle, args, kwargs = payload
-            sp_stck.push(instance, sparkle.__name__)
-            instance._execute_sparkle(sparkle, *args, **kwargs)
-            sp_stck.pop()
-
-    def _schedule_next_timer(self):
-        reference = time.time()
-        next_timer_expire = 0.0
-        while next_timer_expire == 0.0:
-            next_timer_expire = self.timers[0].check_on_expiration(reference) if self.timers else 60.0
-
-        if self._timer_id is not None:
-            self.root.after_cancel(self._timer_id)
-            self._timer_id = None
-
-        if next_timer_expire > 0.0:
-            ms = max(0, int(next_timer_expire * 1000))
-            if ms > 60000: ms = 60000  # Max 1 minuut wachten als er geen timers zijn
-            self._timer_id = self.root.after(ms, self._on_tk_timer_timeout)
-
-    def _on_tk_timer_timeout(self):
-        self._schedule_next_timer()
-
-        # TaskTonic/ttTonicStore/ttTkinterUi.py
-
-    def ttse__on_finished(self):
-        # Als de Catalyst écht klaar is met z'n queues,
-        # sluiten we pas het Tkinter fundament af.
-        if self.root:
-            try:
-                self.root.destroy()
-            except tk.TclError:
-                pass
-        super().ttse__on_finished()
-```
-
-## `File: TaskTonic/ttTonicStore/ttTkinterWidget.py`
-```python
-import tkinter as tk
-from .. import ttSparkleStack
-from ..ttTonic import ttTonic
-
-
-class ttTkinterMixin:
-    """
-    Voegt de 'tttk' functionaliteit toe aan Tkinter widgets.
-    """
-
-    def _get_custom_prefixes(self):
-        return {'tttk': self._bind_tk_event}
-
-    def _bind_tk_event(self, prefix, sparkle_name):
-        # Format: tttk__widget_name__event_or_command
-        base_name = sparkle_name[6:]  # Haal 'tttk__' eraf
-
-        if "__" not in base_name:
-            raise RuntimeError(f"Invalid naming for sparkle '{sparkle_name}'. Expected tttk__widget__event.")
-
-        w_name, e_name = base_name.rsplit("__", 1)
-
-        if not hasattr(self, w_name):
-            raise RuntimeError(f"Widget '{w_name}' not found during binding of '{sparkle_name}'.")
-
-        widget = getattr(self, w_name)
-        tonic_wrapper = getattr(self, sparkle_name)
-
-        # Bepaal of het een attribuut 'command' is of een reguliere event binding
-        if e_name == "command":
-            widget.configure(command=tonic_wrapper)
-        else:
-            # Bijv. e_name == "<Button-1>" of "<Return>"
-            widget.bind(e_name, tonic_wrapper)
-
-
-class ttTkinterFrame(ttTkinterMixin, tk.Frame, ttTonic):
-    def __init__(self, parent=None, **kwargs):
-        if getattr(self, '_ui_init_done', False):
-            return
-
-        ttTonic.__init__(self, **kwargs)
-
-        tk_parent = parent
-        tt_context = ttSparkleStack().get_tonic()
-
-        # Vind de juiste master/parent
-        if tk_parent is None and isinstance(tt_context, (tk.Tk, tk.Frame)):
-            tk_parent = tt_context
-        elif tk_parent is None and hasattr(self.base, 'root'):
-            tk_parent = self.base.root
-
-        tk.Frame.__init__(self, tk_parent)
-        self.setup_ui()
-        self._ui_init_done = True
-
-    def setup_ui(self):
-        """Override deze functie om je widgets aan te maken"""
-        pass
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/__init__.py`
-```python
-from .ttTcpServer import ttTcpServer, ttTcpSession
-from .ttHttpClient import ttHttpGet, ttHttpPost
-
-LET OP: wijzigingen voor https etc zijn nog niet overgenomen!!!
-
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/_design_spec.md`
-# Design Specification: ttConnect Module
-
-## 1. Goal and Philosophy
-The `ttConnect` module is the central network and communication interface for the TaskTonic framework. The design is asynchronous, non-blocking, and strictly layered. The module prevents application logic from getting entangled in bit-masking, byte-buffering, or OS-level socket I/O.
-
-### Architectural Model
-This flowchart shows how responsibilities are strictly separated from top (abstract app logic) to bottom (raw I/O bytes).
-
-```mermaid
-flowchart TD
-    subgraph L4 [L4: Application Layer]
-        DashboardServer[DashboardServer]
-        StateSync[ttStateSync]
-        HttpFetch[ttHttpFetch]
-    end
-
-    subgraph L3 [L3: Session & Routing Layer]
-        HttpSession[ttHttpSession]
-        TcpServer[ttTcpServer]
-    end
-
-    subgraph L2 [L2: Protocol Layer]
-        HttpHandler[HttpProtocolHandler]
-        WsHandler[WsProtocolHandler]
-    end
-
-    subgraph L1 [L1: Core Transport Layer]
-        Selector[SelectorService]
-        TcpSocket[TcpSocketHandler]
-        UdpSocket[UdpSocketHandler]
-    end
-
-    %% Connections L4 <-> L3
-    DashboardServer -->|Spawns| HttpSession
-    
-    %% Connections L4 <-> L2 (Single Shot)
-    HttpFetch -->|Creates| HttpHandler
-    
-    %% Connections L3 <-> L2
-    HttpSession -->|Reads/Writes| HttpHandler
-    HttpSession -->|Upgrades to| WsHandler
-
-    %% Connections L2 <-> L1
-    HttpHandler -->|Parses Bytes| TcpSocket
-    WsHandler -->|Parses Frames| TcpSocket
-    
-    %% Connections L1 internal
-    TcpServer -->|Listens via| Selector
-    TcpSocket -->|Registers in| Selector
-    UdpSocket -->|Registers in| Selector
-```
-
----
-
-## 2. The 4 Network Layers
-
-*   **L1: Core Transport (OS I/O)**
-    *   **Responsibility:** Managing physical sockets and asynchronous OS events.
-    *   **Components:** `SelectorService`[cite: 1], `TcpSocketHandler`[cite: 2], `UdpSocketHandler`[cite: 4].
-    *   **Output:** Fires raw byte streams (e.g., `ttse__on_socket_rd(b'data')`).
-
-*   **L2: Protocol & Serialization**
-    *   **Responsibility:** Structuring fragmented bytes into meaningful data blocks and vice versa.
-    *   **Components:** `HttpProtocolHandler`, `WsProtocolHandler`, `DictSerializer`.
-    *   **Output:** Fires parsed sets to the application layer (e.g., `ttse__on_http_request(headers_dict, body_bytes)`). Manages internal buffers until a message is complete.
-
-*   **L3: Session & Routing**
-    *   **Responsibility:** Managing logical connections, authentication, and protocol upgrades.
-    *   **Components:** `ttHttpSession`, `ttTcpServer`[cite: 2], URL Router.
-    *   **Output:** Decides whether an incoming request is a static file, a webhook, or a protocol upgrade[cite: 5].
-
-*   **L4: Application Toolbox (App Level)**
-    *   **Responsibility:** Executing specific, high-level network tasks.
-    *   **Components:** `ttHttpFetch` (Single-Shot), `ttStateSync` (Debouncer).
-
----
-
-## 3. L4 Components & State Sync Flow
-
-### 3.1. ttHttpFetch (Single-Shot Client)
-An autonomous *fire-and-forget* client for REST or webhook calls. Utilizes `ttTimerSingleShot` to terminate hanging connections[cite: 5].
-
-### 3.2. ttStateSync (The "Dimmer" Solution)
-A state synchronization proxy to prevent network overload during rapid data updates (debouncing).
-
-```mermaid
-sequenceDiagram
-    participant Store as Data Store
-    participant Sync as ttStateSync (L4)
-    participant Fetch as ttHttpFetch (L4)
-    participant Net as ttConnect (L1-L2)
-    
-    Store->>Sync: Update (Target=10%)
-    Sync->>Sync: Start Debounce Timer (100ms)
-    
-    Store->>Sync: Update (Target=40%)
-    Note over Sync: Overwrites internal target (40%),<br/>timer continues.
-    
-    Store->>Sync: Update (Target=100%)
-    Note over Sync: Overwrites internal target (100%),<br/>timer continues.
-    
-    Sync-->>Sync: Timer Expired (100ms)
-    Note over Sync: Network is idle.
-    
-    Sync->>Fetch: Fire Fetch (Target=100%)
-    Note right of Sync: Status = BUSY
-    
-    Fetch->>Net: Send HTTP Request (100%)
-    
-    Store->>Sync: Update (Target=80%)
-    Note over Sync: Overwrites target (80%).<br/>Starts new timer.
-    
-    Sync-->>Sync: Timer Expired (100ms)
-    Note over Sync: Network is BUSY.<br/>Does nothing, waits.
-    
-    Net-->>Fetch: HTTP 200 OK
-    Fetch-->>Sync: Reply Sparkle (Success)
-    
-    Note right of Sync: Status = IDLE.<br/>Last sent = 100%.
-    
-    Note over Sync: Check: 80% != 100%.<br/>Restarts process immediately!
-    Sync->>Fetch: Fire Fetch (Target=80%)
-```
-
----
-
-## 4. Testing Strategy (The Distiller)
-
-*   **Testing L2 (Protocol Handlers):** The `SelectorService` (L1) is **not** started in the distiller. Instead, we instantiate the L2 Protocol Handler and feed it directly via the distiller with mock bytes through its incoming Sparkle.
-    *   *Test 1 (Fragmentation):* Send `b'GET / HTTP/1.1\r\n'` in tick 1, and `b'Host: local\r\n\r\n'` in tick 2. Verify that the Handler only fires the parsed sparkle in tick 2.
-    *   *Test 2 (Garbage):* Send random binary data. Verify that the Handler outputs the status `invalid_protocol` via `ttse__on_socket_status`[cite: 2].
-*   **Testing L3/L4:** Here we mock L2. We send parsed *dicts* directly to the session or sync component to verify if routing and timers respond correctly[cite: 5].
-
----
-
-## 5. Architecture & Code Requirements
-
-1.  **Parsed Data:** Always send fully parsed, structured elements (dicts, lists, tuples) from L2 to L3. Never send fragmented bytes into the application layer.
-2.  **Lifecycle Management:** Use the `ttse__on_socket_status` sparkle consistently across all layers to pass connection statuses ('ready', 'connected', 'error', 'finished')[cite: 2, 4].
-3.  **Language:** Write all code (including variables, class names, strings in print statements, and comments) strictly in English.
-4.  **If-statements:** Always break statements after a colon (`:`) in an `if`-statement onto a new line.
-5.  **Line Length:** Lines of code must not exceed 120 characters.
-6.  **Separation of Concerns:** Strictly isolate data debouncing/syncing (`ttStateSync`) from network protocols (`ttHttpFetch`). The network client must always remain "dumb" and send exactly what it is instructed to.
-7.  **Buffer Limits:** Implement hard limits on buffers in L2 handlers (e.g., max 8KB for HTTP headers). Close the socket immediately (fail-fast) upon exceedance to prevent memory leaks.
-8.  **Test Isolation:** Do not start I/O OS-loops (like the `SelectorService`) or real sockets during unit tests in the distiller. Feed the L2 handlers exclusively with mock events.
-9.  **No Queues for Status:** Never place network requests for current device statuses (like dimmers) in a traditional queue. Always use the latest overwritten status via the state-sync principle.
-
----
-
-## 6. Code Structure Example
-
-```python
-from TaskTonic import ttTonic, ttTimerSingleShot
-
-class StateSync(ttTonic):
-    def __init__(self, target_ip, **kwargs):
-        super().__init__(**kwargs)
-        self.target_ip = target_ip
-        self.target_state = None
-        self.last_sent_state = None
-        self.network_busy = False
-        self.debounce_timer = None
-
-    def ttse__on_store_update(self, new_state):
-        self.target_state = new_state
-        if not self.debounce_timer:
-            self.debounce_timer = ttTimerSingleShot(0.1, name='debounce')
-
-    def ttse__on_debounce(self, _):
-        self.debounce_timer = None
-        
-        if not self.network_busy and self.target_state != self.last_sent_state:
-            self.network_busy = True
-            
-            # Spawn single-shot fetch
-            HttpFetch(
-                ip=self.target_ip, 
-                payload=self.target_state, 
-                reply_sparkle=self.ttsc__on_fetch_reply
-            )
-
-    def ttsc__on_fetch_reply(self, success):
-        self.network_busy = False
-        
-        if success:
-            self.last_sent_state = self.target_state
-        
-        # Check if state changed during network operation
-        if self.target_state != self.last_sent_state:
-            self.debounce_timer = ttTimerSingleShot(0.01, name='debounce')
-```
-
----
-
-## 7. Extensions: RS-232, IPC, and MQTT
-
-These three forms of communication integrate seamlessly into the layered `ttConnect` model. The principle of moving bytes (L1) and interpreting bytes (L2) is universal, allowing you to add new transport layers or protocols without breaking the application layer.
-
-### 7.1. RS-232 (Serial Communication)
-RS-232 falls entirely within this architecture. Instead of a network socket over ethernet or Wi-Fi, you manage a physical communication port (for example, via the `pyserial` library).
-*   **L1 (Transport):** A `SerialPortHandler` is added to the `SelectorService`. It reads and writes raw bytes to and from the physical COM port (TX/RX).
-*   **L2 (Protocol):** A specific parser, such as a `ModbusProtocolHandler` or a custom device parser, turns the incoming byte stream into a usable set or dictionary.
-
-### 7.2. Inter-Process Communication (IPC)
-For communication between different independent Python processes on the same server, you use the exact same layered setup, but with a more efficient transport mechanism.
-*   **L1 (Transport):** You can use Unix Domain Sockets (`UnixSocketHandler`) for blazing-fast local I/O, or simply deploy the existing `TcpSocketHandler` on `localhost` (127.0.0.1).
-*   **L2 (Protocol):** The `DictSerializer` is perfect for this. It packs Python dicts, wraps them in bytes, and sends them over the local connection.
-
-### 7.3. MQTT (Message Queuing Telemetry Transport)
-MQTT is a standard IoT protocol and runs over a TCP connection. Because it is a connection-oriented protocol with its own rules (like ping-timeouts and subscriptions), it requires logic across multiple layers.
-*   **L1 (Transport):** Uses the standard `TcpSocketHandler` to connect to an MQTT broker on port 1883.
-*   **L2 (Protocol):** An `MqttProtocolHandler` translates incoming binary MQTT packets into abstract actions (such as `PUBLISH`, `SUBSCRIBE`, `PINGREQ`) and unpacks the payloads.
-*   **L3 (Session):** An `MqttSession` (Tonic) manages the connection state. It monitors the `keep-alive` timer, handles the *Quality of Service* (QoS), and performs retries if the broker is temporarily unreachable.
-*   **L4 (Application):** Your app layer does not need to know anything about packets or timeouts; it simply calls: `ttMqttClient.publish(topic, payload)`.
-
-### Architectural Model for Extensions
-
-```mermaid
-flowchart TD
-    subgraph L4 [L4: Application Layer]
-        App[Application Logic]
-        MqttClient[ttMqttClient]
-    end
-
-    subgraph L3 [L3: Session & Routing Layer]
-        MqttSession[MqttSession]
-        IpcSession[IpcSessionManager]
-    end
-
-    subgraph L2 [L2: Protocol Layer]
-        MqttHandler[MqttProtocolHandler]
-        ModbusHandler[ModbusProtocolHandler]
-        DictHandler[DictSerializer]
-    end
-
-    subgraph L1 [L1: Core Transport Layer]
-        TcpSocket[TcpSocketHandler]
-        SerialPort[SerialPortHandler]
-        UnixSocket[UnixSocketHandler]
-    end
-
-    %% MQTT Flow
-    MqttClient -->|Pub/Sub| MqttSession
-    MqttSession -->|Manages state| MqttHandler
-    MqttHandler -->|MQTT Packets| TcpSocket
-
-    %% RS-232 Flow
-    App -->|Reads/Writes| ModbusHandler
-    ModbusHandler -->|Raw Bytes| SerialPort
-
-    %% IPC Flow
-    App -->|Dicts| IpcSession
-    IpcSession -->|Routes| DictHandler
-    DictHandler -->|Serialized Bytes| UnixSocket
-```
-
-### Requirements for Extensions
-*   **Transport Isolation:** An L2 handler (like the `MqttProtocolHandler`) must never assume that data is arriving directly via a TCP socket. The handler exclusively receives bytes and returns bytes. This ensures MQTT can effortlessly run over WebSockets (WSS) or even a serial port in the future.
-*   **Non-Blocking I/O in L1:** Local serial ports (`SerialPortHandler`) or IPC pipes must also be read asynchronously and non-blocking within the `SelectorService`, to prevent the main communication loop from stalling.
-*   **Autonomous Recovery in L3:** For protocols like MQTT or persistent IPC connections, the L3 component must autonomously detect network loss, execute retries, and restore subscriptions. The L4 application should not manage these details and must simply rely on data flowing as long as the L3 status indicates 'connected'.
-
----
-
-## 7.4. Store Sync (Distributed Data Store)
-
-Store Sync functions as the ultimate interface between independent applications (IPC or over the network). In this architecture, applications (L4) do not communicate directly with each other, but exclusively with their own local data store. The `ttConnect` module handles the synchronization invisibly.
-
-*   **L1 (Transport):** Uses a transparent `TcpSocketHandler` (for network) or a `UnixSocketHandler` (for IPC) to connect between nodes.
-*   **L2 (Protocol):** Uses the `DictSerializer` to efficiently pack store updates (such as `path`, `new_value`, `old_value`, `source`) into bytes (e.g., via Pickle or JSON) and unpack them.
-*   **L3 (Session):** A specific `StoreSyncSession`. This Tonic recursively subscribes to the local store. As soon as there is a local change, it sends it via L2 to the other node. Conversely, it receives parsed dicts from L2 and overwrites (sets) the local store with them.
-*   **L4 (Application):** Completely decoupled. The application reads and writes to the local `ttTonicStore` as if it were standalone.
-
-### Architectural Flow: Store Sync
-
-```mermaid
-flowchart TD
-    subgraph Node A [Application A]
-        AppA[App Logic A]
-        StoreA[(Local Store A)]
-        SyncSessionA[StoreSyncSession]
-        DictHandlerA[DictSerializer]
-        TcpA[TcpSocketHandler]
-        
-        AppA <-->|Get/Set| StoreA
-        StoreA -->|Subscribe Events| SyncSessionA
-        SyncSessionA -->|Update Dicts| DictHandlerA
-        DictHandlerA -->|Bytes| TcpA
-    end
-
-    subgraph Node B [Application B]
-        TcpB[TcpSocketHandler]
-        DictHandlerB[DictSerializer]
-        SyncSessionB[StoreSyncSession]
-        StoreB[(Local Store B)]
-        AppB[App Logic B]
-        
-        TcpA <-->|Network / IPC| TcpB
-        
-        TcpB -->|Bytes| DictHandlerB
-        DictHandlerB -->|Update Dicts| SyncSessionB
-        SyncSessionB -->|Set| StoreB
-        StoreB -->|Trigger Events| AppB
-    end
-```
-
----
-
-## 8. Design Requirements
-
-To guarantee the stability and reusability of your code framework, the following design requirements apply strictly to the entire `ttConnect` module.
-
-### Structure & Responsibilities Requirements
-*   Always send fully parsed, structured elements (dicts, lists, tuples) from L2 to L3. Never send fragmented bytes.
-*   Consistently use the `ttse__on_socket_status` sparkle across all layers for lifecycle management ('ready', 'connected', 'error', 'finished').
-*   Strictly isolate data debouncing/syncing (`ttStateSync`) from network protocols (`ttHttpFetch`). The network client must always remain "dumb".
-*   Do not use infinitely growing buffers in L2 handlers. Enforce hard limits (e.g., 8KB for headers) and close the socket immediately (fail-fast) upon exceedance.
-*   Do not start I/O OS-loops or real sockets during unit tests in the distiller. Feed L2 handlers purely with mocked events.
-*   Never place network requests for device statuses (like dimmers) in a traditional queue; always use the latest overwritten status.
-
-### Store Sync Requirements
-*   Always filter in the `StoreSyncSession` (L3) based on the `source` of the store update to prevent infinite loops (ping-pong effects) between synchronized stores. Only send an update over the network if the local change did not originate from the sync session itself.
-*   The application layer (L4) must not handle network statuses during a Store Sync. If the connection drops, L4 simply continues writing to the local store. It is the responsibility of L3 to buffer changes or perform a resync once the connection is restored.
-
-### Code Standards Requirements
-1.  **Language:** Code (including variables, function names, comments, and strings in print statements) MUST strictly be written in English.
-2.  **Line Length:** Lines of code must never exceed 120 characters.
-3.  **If-statements:** Code executed after an `if` statement's colon (`:`) must strictly be placed on a new line. Never use single-line `if` statements.
-
-### Code Structure Example: StoreSyncSession
-
-```python
-from TaskTonic import ttTonic
-
-class StoreSyncSession(ttTonic):
-    def __init__(self, target_store, sync_path, **kwargs):
-        super().__init__(**kwargs)
-        self.target_store = target_store
-        self.sync_path = sync_path
-
-    def ttse__on_start(self):
-        # Subscribe to local changes to forward them over the network
-        self.target_store.subscribe(
-            self.sync_path + '/**',
-            self.ttse__on_local_store_update,
-            recursive=True
-        )
-
-    def ttse__on_local_store_update(self, updates):
-        for path, new_value, old_value, source in updates:
-            # Prevent infinite sync loops: only forward if WE didn't cause the update
-            if source != self.id:
-                sync_payload = {
-                    'action': 'set',
-                    'path': path,
-                    'value': new_value
-                }
-                
-                if hasattr(self.base, 'ttsc__send_data'):
-                    self.base.ttsc__send_data(sync_payload)
-
-    def ttse__on_remote_sync_data(self, payload):
-        if not isinstance(payload, dict):
-            return
-            
-        action = payload.get('action')
-        if action == 'set':
-            path = payload.get('path')
-            value = payload.get('value')
-            
-            # Apply remote changes to local store, using our ID as the source
-            with self.target_store.source(self.id):
-                self.target_store.set(path, value)
-```
-
-# 9. Naming
-
-### Internal Components (L1 till L3)
-*   **Layer 1 (Core Transport)**
-    *   `ttL1SelectorService`
-    *   `ttL1TcpSocketHandler`
-    *   `ttL1UdpSocketHandler`
-*   **Layer 2 (Protocol & Serialization)**
-    *   `ttL2HttpParser`
-    *   `ttL2WsParser`
-    *   `ttL2DictSerializer`
-*   **Layer 3 (Session & Routing)**
-    *   `ttL3HttpSession`
-    *   `ttL3TcpListener`
-    *   `ttL3StoreSyncNode`
-
-### Publc App-Tools (L4 - No layer id)
-*   `ttFetch`
-*   `ttSmartSync`
-*   `ttWebhookTrigger`
-
-# 10. connection dict
-
-Every layer has to be initialysed. In stead of repeat all parameters we use a connection dict. 
-Every can parse en check this in `__init__`. It is defined as:
-```python
-connection_dict = {
-    # Layer 1 definition
-    'transport': 'tcp',      # tcp | udp | rs232
-    
-    # Layer 2 definition
-    'parser': 'json',        # transparent | http | str | json
-    
-    # Operating mode
-    'role': 'server',        # client | server | session
-    
-    # Addressing
-    'host': 'localhost',
-    'port': 8080,            
-    'addr': ('127.0.0.1', 8080), # Standard socket tuple
-    
-    # Role-specific configurations
-    'server': {
-        'max_clients': 1,
-        'max_os_listen': 1, #default 1, or 511 when max_clients > 1
-        'close_after_last_socket': False
-    },
-    
-    'session': {
-        'addr': None,        # To be generated/assigned
-        'listener_id': None, # Links back to the parent server
-    },
-    
-    # Timeouts in milliseconds
-    'timeout': (5000, 30000) # (connect_timeout, data_timeout)
-        or
-    'timeout': 30000 # both data and connection timeout
-}
-```
-
----
-
-## `File: TaskTonic/ttTonicStore/ttConnect/ttHttpClient.py`
-```python
-from TaskTonic import ttTonic, ttTimerSingleShot
-from .ttL3HttpClientProtocol import ttL3HttpClientProtocol
-
-class _HttpClientBase(ttTonic):
-    def __init__(self, host, port, path, headers=None, timeout=3, retries=3, **kwargs):
-        super().__init__(**kwargs)
-        self.connection = {
-            'role': 'client',
-            'transport': 'tcp',
-            'parser': 'http',
-            'host': host,
-            'port': port,
-        }
-        self.session = None
-        self.tm = None
-        self.timeout = timeout
-        self.retries = retries
-
-    def ttse__on_start(self):
-        self.ttsc__start_new_session()
-
-    def ttsc__start_new_session(self):
-        self.session = ttL3HttpClientProtocol(connection=self.connection)
-        self.tm = ttTimerSingleShot(seconds=self.timeout, name='session_timeout')
-
-    def ttse__on_connected(self):
-        pass
-
-    def ttse__on_http_response(self, status, headers, body):
-        # Determine the logical result based on standard HTTP status codes
-        if 200 <= status < 300:
-            result_str = 'success'
-        else:
-            result_str = 'http_error'
-        self._notify_base( result_str, status, body)
-        self.finish()
-
-    def ttse__on_session_timeout(self, _):
-        if self._no_retries_left():
-            self.log("HTTP Request timed out.")
-            self._notify_base( 'timeout', 408, 'Request timed out')
-            self.finish()
-
-    def _ttss__on_infusion_completed(self, infusion):
-        if self.session is not None and self.session == infusion:
-            if self._no_retries_left():
-                self._notify_base( 'failed', 0, 'Session terminated prematurely')
-                self.finish()
-        super()._ttss__on_infusion_completed(infusion)
-
-    def finish(self):
-        self.session=None
-        super().finish()
-
-    def _no_retries_left(self):
-        self.retries -= 1
-        if self.retries > 0:
-            self.session.finish()
-            self.tm.finish()
-            self.session = None
-            self.tm = None
-            self.ttsc__start_new_session()
-            return False
-        return True
-
-
-    def _notify_base(self, result, http_status, data):
-        try:
-            name = self.name.strip().lower().replace(" ", "_")
-            sparkle_back = \
-                getattr(self.base, f"ttse__on_{name}_result",
-                getattr(self.base, f"ttse__on_req_{name}_result",
-                getattr(self.base, "ttse__on_http_req_result",
-                None)))
-            sparkle_back(self, result, http_status, data)
-        except AttributeError:
-            raise AttributeError(f"{self.base} does not have a valid sparkle_back for http requests")
-
-
-class ttHttpGet(_HttpClientBase):
-    """One-shot HTTP GET Client."""
-    def __init__(self, host, port, path, headers=None, timeout=3, retries=3, **kwargs):
-        super().__init__(host, port, path, headers=headers, timeout=timeout, retries=retries, **kwargs)
-        self.path = path
-        self.headers = headers
-
-    def ttse__on_connected(self):
-        self.session.ttsc__send_get_request(self.path, self.headers)
-
-
-class ttHttpPost(_HttpClientBase):
-    """One-shot HTTP POST Client."""
-    def __init__(self, host, port, path, payload, headers=None, timeout=3, retries=3, **kwargs):
-        super().__init__(host, port, path, headers=headers, timeout=timeout, retries=retries, **kwargs)
-        self.path = path
-        self.headers = headers
-        self.payload = payload
-
-    def ttse__on_connected(self):
-        self.session.ttsc__send_post_request(self.path, self.payload, self.headers)
-
-
-class ttHttpWebSocket(_HttpClientBase):
-    """
-    Persistent WebSocket Client.
-    Overrides standard HTTP completion to maintain an active connection.
-    """
-
-    def __init__(self, host, port, path, headers=None, timeout=5, retries=3, **kwargs):
-        super().__init__(host, port, path, headers=headers, timeout=timeout, retries=retries, **kwargs)
-        self.path = path
-        self.headers = headers if headers is not None else {}
-        self.is_upgraded = False
-
-    def ttse__on_connected(self):
-        # Triggered by _HttpClientBase when the TCP connection is established
-        self.log(f"Initiating WebSocket handshake for {self.path}")
-        # Assuming the session has a method to format and send the handshake
-        self.session.ttsc__send_ws_handshake(self.path, self.headers)
-
-    def ttse__on_http_response(self, status, headers, body):
-        # Override the base behavior which expects 200-299 and finishes the liquid
-        if status == 101:
-            self.is_upgraded = True
-            self.log("WebSocket handshake successful. Upgraded to WS.")
-
-            # Stop the initial connection timeout timer
-            if self.tm:
-                self.tm.finish()
-                self.tm = None
-
-            self._notify_ws_event('connected', None)
-        else:
-            self.log(f"WebSocket handshake failed. Status: {status}")
-            self._notify_ws_event('failed', status)
-            self.finish()
-
-    def ttse__ws_rcv_data(self, data):
-        # Sparkle called by the session when a WebSocket frame is received
-        if self.is_upgraded:
-            self._notify_ws_event('data', data)
-
-    def ttsc__send_message(self, message):
-        # Method for the base to send data out
-        if self.is_upgraded:
-            if self.session:
-                self.session.ttsc__send_ws_frame(message)
-        else:
-            self.log("Cannot send message: WebSocket is not upgraded.")
-
-    def _notify_ws_event(self, event_type, data):
-        """Routes specific WS events to the parent base."""
-        try:
-            name = self.name.strip().lower().replace(" ", "_")
-            sparkle_back = getattr(
-                self.base, f"ttse__on_{name}_ws_{event_type}",
-                getattr(self.base, f"ttse__on_ws_{event_type}", None)
-            )
-
-            if sparkle_back:
-                sparkle_back(self, data)
-
-        except AttributeError:
-            raise AttributeError(f"{self.base} does not have a valid sparkle for {event_type}")
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/ttL0SelectorService.py`
-```python
-# TaskTonic/ttTonicStore/ttNetworking/ttL0SelectorService.py
-
-from TaskTonic import ttCatalyst, ttSparkleStack
-import socket
-import selectors
-import threading
-import queue
-import time
-
-
-'''
-Designer Note: 
-The SelectorHandler is designed as a catalyst for both itself and the socket handlers. This ensures 
-that all 'sparkles' are executed from the same thread, which is required because Python's selectors 
-are not thread-safe by design.
-
-In the sparkling loop, we need to monitor both the catalyst queue and selector events. Since we 
-want to avoid polling (busy waiting), a adapted queue is created: MyNotifyingQueue. Putting data now 
-also signals a notification channel to trigger a selector event. This wakes up the loop, allowing 
-it to process the queue and execute the sparkles.
-'''
-
-class SelectorService(ttCatalyst):
-    """
-    The central engine for OS-level network I/O.
-    This Catalyst blocks on selectors.select() instead of a standard queue,
-    making it highly efficient for handling (thousands of) sockets.
-    """
-    # NEW SERVICE NAME to avoid conflicts with legacy code
-    _tt_is_service = 'networking_selector_service'
-    _tt_base_liquid = True
-    _tt_force_stealth_logging = True
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(dont_start_yet=True)
-
-        self.register_data = {}
-        self._queue_filled_notify_channel = None
-        self._queue_filled_notify_channel_read = None
-
-        # Startup notifier
-        self.selector = selectors.DefaultSelector()
-        self._queue_filled_notify_channel, self._queue_filled_notify_channel_read = socket.socketpair()
-        self._queue_filled_notify_channel.setblocking(False)
-        self._queue_filled_notify_channel_read.setblocking(False)
-
-        # Register the notification socket
-        self.selector.register(
-            self._queue_filled_notify_channel_read,
-            selectors.EVENT_READ,
-            (1, self._handle_queue_filled_notify_channel, None)
-        )
-        self.start_sparkling()
-
-    def _init_service(self, *args, context=None, **kwargs):
-        pass
-
-    def new_catalyst_queue(self):
-        class MyNotifyingQueue(queue.SimpleQueue):
-            def __init__(self, catalyst, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.catalyst = catalyst
-
-            def put(self, item):
-                super().put(item)
-                try:
-                    # Wake up the selector loop!
-                    self.catalyst._queue_filled_notify_channel.send(b'1')
-                except:
-                    pass
-
-        return MyNotifyingQueue(self)
-
-    def sparkle(self):
-        self.thread_id = threading.get_ident()
-        sp_stck = ttSparkleStack()
-        sp_stck.catalyst = self
-        self.sparkling = True
-        sparkles_in_queue = True
-
-        while self.sparkling:
-            reference = time.time()
-            next_timer_expire = 0.0
-
-            while next_timer_expire == 0.0:
-                if self.timers:
-                    next_timer_expire = self.timers[0].check_on_expiration(reference)
-                else:
-                    next_timer_expire = 60.0
-
-            if sparkles_in_queue:
-                next_timer_expire = 0.0
-
-            try:
-                # Block efficiently at the OS level
-                events = self.selector.select(timeout=next_timer_expire)
-
-                sp_stck.push(self, 'os_network_event')
-                for key, mask in events:
-                    sock = key.fileobj
-                    mode, rd_sparkle, wr_sparkle = key.data
-
-                    if mode == 1:  # Connection read/write (TCP or UDP data)
-                        if mask & selectors.EVENT_READ:
-                            # Check socket type to determine the correct read method
-                            if sock.type == socket.SOCK_DGRAM:
-                                try:
-                                    # UDP: Read datagram and capture sender address
-                                    data, addr = sock.recvfrom(65535)
-                                    if data:
-                                        # Queue the Sparkle with data AND address
-                                        rd_sparkle(data, addr)
-                                except OSError:
-                                    pass
-                            else:
-                                try:
-                                    # TCP: Read stream data
-                                    data = sock.recv(65536)
-                                except OSError:
-                                    data = b''
-
-                                # An empty byte string in TCP means the connection is closed
-                                if not data:
-                                    self.unregister(sock=sock)
-
-                                # Queue the Sparkle with just the data
-                                rd_sparkle(data)
-
-                        if mask & selectors.EVENT_WRITE:
-                            wr_sparkle()
-
-                    elif mode == 2:  # TCP server accept
-                        conn, addr = sock.accept()
-                        conn.setblocking(False)
-                        rd_sparkle(conn, addr)
-                sp_stck.pop()
-
-            except TimeoutError:
-                pass
-            except OSError as e:
-                if getattr(e, 'winerror', 0) == 10038:
-                    pass  # Bad file descriptor
-                else:
-                    raise e
-            except Exception:
-                raise
-
-            # Process pending TaskTonic Sparkles
-            try:
-                instance, sparkle, args, kwargs, sp_stck.source = self.catalyst_queue.get_nowait()
-                sp_name = sparkle.__name__
-                sp_stck.push(instance, sp_name)
-                instance._execute_sparkle(sparkle, *args, **kwargs)
-                sp_stck.pop()
-
-                sp_stck.source = (instance, sp_name)
-                while self.extra_sparkles:
-                    instance, sparkle, args, kwargs = self.extra_sparkles.pop(0)
-                    sp_stck.push(instance, sparkle.__name__)
-                    instance._execute_sparkle(sparkle, *args, **kwargs)
-                    sp_stck.pop()
-                sparkles_in_queue = True
-            except queue.Empty:
-                sparkles_in_queue = False
-
-        # Cleanup
-        self.selector.unregister(self._queue_filled_notify_channel_read)
-        self._queue_filled_notify_channel.close()
-        self._queue_filled_notify_channel_read.close()
-
-    def _handle_queue_filled_notify_channel(self, data):
-        pass  # Flush the dummy byte
-
-    def register(self, sock, context, mode=1, mask=None, rd=None, wr=None, rd_sparkle=None, wr_sparkle=None):
-        if sock is None: sock = context.comm_socket
-
-        if mask is None:
-            mask = 0
-            if rd is not None and rd: mask |= selectors.EVENT_READ
-            if wr is not None and wr: mask |= selectors.EVENT_WRITE
-            if mask == 0: mask = selectors.EVENT_READ
-
-        if rd_sparkle is None:
-            defaults_rd = ['ttse__on_socket_rd', 'ttse__on_udp_data', 'ttse__on_tcp_data']
-            for default_name in defaults_rd:
-                if hasattr(context, default_name):
-                    rd_sparkle = getattr(context, default_name)
-                    break
-            # Fail-fast alleen als we NU direct willen lezen en niets hebben gevonden
-            if mask & selectors.EVENT_READ and rd_sparkle is None:
-                raise RuntimeError(
-                    f"[{context.name}] Selector registration failed: Socket configured for "
-                    f"READ events, but no default method found."
-                )
-
-        if wr_sparkle is None:
-            defaults_wr = ['ttse__on_socket_wr', 'ttse__on_udp_wr', 'ttse__on_tcp_wr']
-            for default_name in defaults_wr:
-                if hasattr(context, default_name):
-                    wr_sparkle = getattr(context, default_name)
-                    break
-            if mask & selectors.EVENT_WRITE and wr_sparkle is None:
-                raise RuntimeError(
-                    f"[{context.name}] Selector registration failed: Socket configured for "
-                    f"WRITE events, but no default method found."
-                )
-
-        self.register_data[sock] = {'mask': mask, 'data': (mode, rd_sparkle, wr_sparkle)}
-        self.selector.register(sock, mask, (mode, rd_sparkle, wr_sparkle))
-
-    def unregister(self, sock=None):
-        try:
-            self.selector.unregister(sock)
-        except:
-            pass
-        try:
-            self.register_data.pop(sock)
-        except:
-            pass
-
-    def modify(self, sock, mask=None, rd=None, wr=None):
-        if mask is None:
-            mask = self.register_data[sock]['mask']
-            if rd is not None:
-                mask = mask & ~selectors.EVENT_READ | (selectors.EVENT_READ if rd else 0)
-            if wr is not None:
-                mask = mask & ~selectors.EVENT_WRITE | (selectors.EVENT_WRITE if wr else 0)
-
-        if mask == 0:
-            if self.register_data[sock]['mask'] != 0:
-                self.selector.unregister(sock)
-        else:
-            if self.register_data[sock]['mask'] == 0:
-                self.selector.register(sock, mask, self.register_data[sock]['data'])
-            else:
-                self.selector.modify(sock, mask, self.register_data[sock]['data'])
-        self.register_data[sock]['mask'] = mask
-
-    def _ttss__main_catalyst_finished(self):
-        pass
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/ttL1TcpListener.py`
-```python
-import socket, threading
-
-from TaskTonic import ttTonic, ttLog, ttTimerSingleShot
-from .ttL0SelectorService import SelectorService
-
-
-class ttL1TcpListener(ttTonic):
-    def __init__(self, connection=None, on_new_sparkle=None, **kwargs):
-        self.selector_service = self.tt_mark_crucial(SelectorService())
-        super().__init__(catalyst='networking_selector_service', **kwargs)
-
-        self.connection = connection if connection is not None else {}
-
-        if connection.get('role', '') != 'server':
-            raise ValueError("Connection role for ttL1TcpListener must be 'server'")
-        if connection.get('transport', '') != 'tcp':
-            raise ValueError("Transport for ttL1TcpListener must be 'tcp'")
-
-        addr = connection.get('addr', (None, None))
-        self.port = connection.get('port', addr[1])
-        self.host = connection.get('host', addr[0])
-        if self.port is None or self.host is None:
-            raise ValueError("Port and host must be specified for ttL1TcpListener")
-
-        if 'server' not in connection:
-            raise ValueError("Server configuration must be specified for ttL1TcpListener")
-
-        server = connection['server']
-        self.max_clients = server.get('max_clients')
-        self.max_os_listen = server.get('max_os_listen')
-        self.close_after_last_socket = server.get('close_after_last_socket', False)
-
-        if self.max_os_listen is None:
-            self.max_os_listen = 1 if self.max_clients and self.max_clients == 1 else 511
-        self.max_reached = False
-
-        self.server_socket = None
-        self.clients = {}
-        self.on_new_sparkle = on_new_sparkle
-
-    def ttse__on_start(self):
-        self.log(f'Init listener: {self.host}:{self.port}')
-        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server_socket.bind((self.host, self.port))
-        self.server_socket.listen(self.max_os_listen)
-        self.server_socket.setblocking(False)
-        self.selector_service.register(self.server_socket, self, rd=1, mode=2, rd_sparkle=self.ttse__on_incoming_connection)
-
-    def ttse__on_incoming_connection(self, conn, addr):
-        self.log(f'New client {addr[0]}:{addr[1]} connected to listener {self.host}:{self.port}')
-
-        self.clients[addr] = {
-            'conn': conn,
-        }
-
-        session_connection = {
-            'role': 'session',
-            'transport': 'tcp',
-            'parser': self.connection.get('parser'),
-            'host': self.host,
-            'port': self.port,
-            'addr': (self.host, self.port),
-            'session': {
-                'addr': addr,
-                'listener_id': self.id,
-            },
-            'timeout': self.connection.get('timeout'),
-        }
-
-        if self.on_new_sparkle: self.on_new_sparkle(session_connection)
-
-        if len(self.clients) == self.max_clients:
-            self.log(f'Listener {self.host}:{self.port} reached max clients ({self.max_clients})')
-            self.selector_service.modify(self.server_socket, rd=0)
-            self.max_reached = True
-
-    def ttsc__recheck_max_clients(self):
-        client_cnt = len(self.clients)
-        if self.close_after_last_socket and client_cnt ==0:
-            self.log(f'Listener {self.host}:{self.port} closed after last client')
-            self.finish()
-            return
-
-        if self.max_reached and client_cnt < self.max_clients:
-            self.log(f'Listener {self.host}:{self.port} reopened for new clients')
-            self.selector_service.modify(self.server_socket, rd=1)
-            self.max_reached = False
-
-    def ttse__on_finished(self):
-        self.selector_service.unregister(sock=self.server_socket)
-        self.server_socket.close()
-        for client in self.clients.values():
-            client['conn'].close()
-
-    # == Client admin ======================================================================================
-    def release_client(self, addr):
-        if self.catalyst.thread_id != threading.get_ident():
-            raise RuntimeError("Must be called from L1 tonic in the selector service thread")
-
-        client_admin = self.clients.pop(addr, None)
-        if client_admin is None: return
-
-        conn = client_admin['conn']
-        conn.close()
-
-        if self.max_reached: self.ttsc__recheck_max_clients()
-
-    def claim_client(self, addr):
-        if self.catalyst.thread_id != threading.get_ident():
-            raise RuntimeError("Must be called from L1 tonic in the selector service thread")
-
-        client_admin = self.clients.get(addr)
-        if client_admin is None: return None
-        if client_admin.get('claimed', False): return None
-        client_admin['claimed'] = True
-
-        return client_admin['conn']
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/ttL1TcpSockets.py`
-```python
-import socket, errno
-
-from TaskTonic import ttTonic, ttLog, ttTimerSingleShot
-from .ttL0SelectorService import SelectorService
-
-class ttL1TcpSocketHandler(ttTonic):
-    def __init__(self, connection=None, **kwargs):
-
-        self.selector_service = self.tt_mark_crucial(SelectorService())
-        super().__init__(catalyst='networking_selector_service', **kwargs)
-
-        if connection is None:
-            raise ValueError('Connection must be specified')
-        self.connection = connection
-
-        # connection check and init
-        if connection.get('transport', '') != 'tcp':
-            raise ValueError('Connection transport must be tcp')
-
-        # init
-        self.comm_socket = None
-        self.comm_addr = None
-        self.retry = 0
-        self.rcv_buf = b''
-        self.send_buf = b''
-        self.buffering_send = False
-
-        self.host = connection['host']
-        self.port = connection['port']
-
-        conn_role = connection.get('role', '')
-
-        if conn_role == 'server':
-            raise ValueError('Server configuration not supported, use Server class instead')
-
-        elif conn_role == 'client':
-            self.to_state('init_client')
-
-        elif conn_role == 'session':
-            self.to_state('init_session')
-        else:
-            raise ValueError('Error in connection dict, unknown role')
-
-    def ttse__on_start(self):
-        pass
-
-    def ttse_init_session__on_enter(self):
-        listener = self.ledger.get_tonic_by_id(self.connection['session']['listener_id'])
-        self.comm_addr = self.connection['session']['addr']
-        self.comm_socket = listener.claim_client(self.comm_addr)
-        self.selector_service.register(self.comm_socket, self)
-        self.to_state('connected')
-
-    def ttse_init_client__on_enter(self):
-        self.log(f'Init client: connect to {self.host}:{self.port}')
-        self.comm_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.comm_socket.setblocking(False)
-
-        try:
-            self.selector_service.register(self.comm_socket, self, wr=1)
-            self.comm_socket.connect((self.host, self.port))
-        except BlockingIOError as e:
-            # Dit is het verwachte asynchrone gedrag: de verbinding is 'in progress'
-            if e.errno == errno.EINPROGRESS or e.errno == errno.WSAEWOULDBLOCK:
-                self.to_state('client_wait_for_connection')
-            else:
-                self.log(f"Blocking connection error: {e}")
-                self.finish()
-            return
-        except Exception as e:
-            # Vangt socket.gaierror (DNS fouten), ConnectionRefusedError, etc. af
-            self.log(f"Connection failed (Network/DNS error): {e}")
-            self.finish()
-            return
-
-        self.comm_addr = f'{self.host}:{self.port}'
-        self.to_state('connected')
-
-    def ttse_client_wait_for_connection__on_socket_wr(self):
-        err = self.comm_socket.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-        if err:
-            import os
-            self.log(f"Connection failed: {os.strerror(err)}")
-            self.selector_service.unregister(self.comm_socket)
-            self.comm_socket.close()
-            self.comm_socket = None
-
-            if self.retry > 3:
-                self.finish()
-            else:
-                self.retry += 1
-                self.to_state('wait_for_retry')
-            return
-
-        self.comm_addr = f'{self.host}:{self.port}'
-        self.to_state('connected')
-
-    def ttse_wait_for_retry__on_enter(self):
-        self.log("Scheduling connection retry in 2 seconds...")
-        ttTimerSingleShot(seconds=2, name='tm_retry')
-
-    def ttse_wait_for_retry__on_tm_retry(self, _):
-        self.log("Attempting to reconnect to the server...")
-        self.to_state('init_client')
-
-    def ttse_connected__on_enter(self):
-        self.selector_service.modify(self.comm_socket, rd=1, wr=0)
-        self._update_connection_active()
-
-    def ttse_connected__on_socket_rd(self, data):
-        if data:
-            self.base.ttse__on_socket_data(data)
-        else:
-            self.finish()
-
-    def ttse_connected__on_socket_wr(self):
-        self._send(self.send_buf)
-
-    def ttsc_connected__send(self, data):
-        self._send(data)
-
-    def ttsc_connected__send_data(self, bdata):
-        if self.buffering_send:
-            self.send_buf += bdata
-        else:
-            self._send(bdata)
-
-    def _send(self, bdata):
-        try:
-            sent = self.comm_socket.send(bdata)
-        except BlockingIOError:
-            sent = 0
-
-        if sent == len(bdata):
-            self.send_buf = b''
-            self.buffering_send = False
-            self.selector_service.modify(self.comm_socket, wr=0)
-        else:
-            self.send_buf = bdata[sent:]
-            self.buffering_send = True
-            self.selector_service.modify(self.comm_socket, wr=1)
-
-    def ttse_connected__on_exit(self):
-        self.log(f'Disconnected from {self.comm_addr}')
-        self._update_connection_lost()
-
-    def ttse__on_finished(self):
-        """Cleanup socket resources before allowing the tonic to complete."""
-        if hasattr(self.base, 'ttse__on_socket_finished'):
-            self.base.ttse__on_socket_finished()
-
-        if self.comm_socket:
-            self.selector_service.unregister(sock=self.comm_socket)
-            self.comm_socket.close()
-            self.comm_socket = None
-            if self.connection['role'] == 'session':
-                listener = self.ledger.get_tonic_by_id(self.connection['session']['listener_id'])
-                if listener:
-                    listener.release_client(self.comm_addr)
-
-    #== Helper methods ===========================================================================================
-    def _update_connection_active(self):
-        if hasattr(self.base, 'ttse__on_connected'):
-            self.base.ttse__on_connected()
-
-    def _update_connection_lost(self):
-        if hasattr(self.base, 'ttse__on_connection_lost'):
-            self.base.ttse__on_connection_lost()
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/ttL2HttpParser.py`
-```python
-from TaskTonic import ttTonic
-from .ttL1TcpSockets import ttL1TcpSocketHandler
-
-
-class ttL2HttpParser(ttTonic):
-    """
-    L2 Protocol Handler for HTTP traffic.
-    Transforms byte streams into structured headers and payload using native states.
-    Supports both 'server' (Request parsing) and 'client' (Response parsing) roles.
-    Includes WebSocket unframing when upgraded.
-    """
-
-    def __init__(self, connection=None, **kwargs):
-        super().__init__(**kwargs)
-        if connection is None:
-            raise ValueError("Connection must be provided")
-
-        self.connection = connection
-        self.is_client = (self.connection.get('role') == 'client')
-
-        self.socket = self.tt_mark_crucial(ttL1TcpSocketHandler(connection=self.connection))
-        self.request_buffer = b''
-        self.max_buffer_size = 8192
-        self.current_headers = {}
-        self.current_method = ''
-        self.current_path = ''
-        self.current_status = 0
-        self.expected_body_length = 0
-
-        # DataFrame parsing state for WebSockets
-        self.ws_opcode = None
-
-        self.to_state('headers')
-
-    def ttse__on_socket_data(self, data):
-        """Receives raw byte chunks from the L1 transport layer."""
-        if not data:
-            return
-
-        self.request_buffer += data
-
-        if len(self.request_buffer) > self.max_buffer_size:
-            self.log("Buffer limit exceeded. Closing connection.")
-            self.ttse__on_connection_lost()
-            self.finish()
-            return
-
-        self.ttsc__process_buffer()
-
-    # ==========================================
-    # HTTP: HEADERS STATE
-    # ==========================================
-    def ttse_headers__on_enter(self):
-        """Reset header variables upon entering the headers state."""
-        self.expected_body_length = 0
-        self.current_headers = {}
-        self.current_status = 0
-        self.current_method = ''
-        self.current_path = ''
-
-    def ttsc_headers__process_buffer(self):
-        """Processes the buffer state machine for headers."""
-        if b'\r\n\r\n' in self.request_buffer:
-            headers_raw, remaining_data = self.request_buffer.split(b'\r\n\r\n', 1)
-            self.request_buffer = remaining_data
-
-            header_text = headers_raw.decode('utf-8', errors='ignore')
-            lines = header_text.split('\r\n')
-
-            if len(lines) == 0:
-                return
-
-            request_line = lines[0].split(' ', 2)
-            if len(request_line) >= 2:
-                if not self.is_client:
-                    # Server mode: GET /path HTTP/1.1
-                    self.current_method = request_line[0]
-                    self.current_path = request_line[1]
-                else:
-                    # Client mode: HTTP/1.1 200 OK
-                    status_str = request_line[1]
-                    if status_str.isdigit():
-                        self.current_status = int(status_str)
-                    else:
-                        self.current_status = 0
-
-            for line in lines[1:]:
-                if ':' in line:
-                    key, value = line.split(':', 1)
-                    self.current_headers[key.strip().lower()] = value.strip()
-
-            content_length_str = self.current_headers.get('content-length', '0')
-            if content_length_str.isdigit():
-                self.expected_body_length = int(content_length_str)
-            else:
-                self.expected_body_length = 0
-
-            self.to_state('body')
-            self.ttsc__process_buffer()
-
-    # ==========================================
-    # HTTP: BODY STATE
-    # ==========================================
-    def ttsc_body__process_buffer(self):
-        """Processes the buffer state machine for the payload body."""
-        if len(self.request_buffer) >= self.expected_body_length:
-            body_data = self.request_buffer[:self.expected_body_length]
-            self.request_buffer = self.request_buffer[self.expected_body_length:]
-
-            if not self.is_client:
-                # Server routing
-                if hasattr(self.base, 'ttse__on_l2_http_request'):
-                    self.base.ttse__on_l2_http_request(
-                        self.current_method,
-                        self.current_path,
-                        self.current_headers,
-                        body_data
-                    )
-            else:
-                # Client routing
-                if hasattr(self.base, 'ttse__on_l2_http_response'):
-                    self.base.ttse__on_l2_http_response(
-                        self.current_status,
-                        self.current_headers,
-                        body_data
-                    )
-
-            self.to_state('headers')
-            self.ttsc__process_buffer()
-
-    # ==========================================
-    # WEBSOCKET STATE (Upgraded Protocol)
-    # ==========================================
-    def ttsc__upgrade_to_web_socket(self):
-        """Command called by L3 when the HTTP 101 Handshake is complete."""
-        self.to_state('websocket')
-
-    def ttsc_websocket__process_buffer(self):
-        """Parses incoming WebSocket frames, handles unmasking, and delivers payload."""
-        # A minimal WebSocket frame is 2 bytes long
-        while len(self.request_buffer) >= 2:
-            # First byte: FIN bit and Opcode
-            b1 = self.request_buffer[0]
-            fin = b1 & 0x80
-            opcode = b1 & 0x0F
-
-            # Second byte: Mask bit and Payload Length
-            b2 = self.request_buffer[1]
-            masked = b2 & 0x80
-            payload_length = b2 & 0x7F
-
-            header_length = 2
-
-            # Determine actual payload length if extended
-            if payload_length == 126:
-                if len(self.request_buffer) < 4:
-                    return  # Wait for more data
-                payload_length = int.from_bytes(self.request_buffer[2:4], 'big')
-                header_length = 4
-            elif payload_length == 127:
-                if len(self.request_buffer) < 10:
-                    return  # Wait for more data
-                payload_length = int.from_bytes(self.request_buffer[2:10], 'big')
-                header_length = 10
-
-            # If masking is used, the next 4 bytes are the masking key
-            masks = None
-            if masked:
-                if len(self.request_buffer) < header_length + 4:
-                    return  # Wait for more data
-                masks = self.request_buffer[header_length:header_length + 4]
-                header_length += 4
-
-            # Check if we have the full payload in the buffer
-            if len(self.request_buffer) < header_length + payload_length:
-                return  # Frame incomplete, wait for more data
-
-            # Extract the raw payload
-            raw_payload = self.request_buffer[header_length:header_length + payload_length]
-
-            # Slice the buffer to prepare for the next frame
-            self.request_buffer = self.request_buffer[header_length + payload_length:]
-
-            # Close connection opcode (0x8)
-            if opcode == 0x8:
-                self.ttse__on_connection_lost()
-                self.finish()
-                return
-
-            # Ping opcode (0x9) -> Send Pong
-            if opcode == 0x9:
-                pong_frame = bytearray([0x8A, payload_length])
-                if payload_length > 0:
-                    pong_frame.extend(raw_payload)
-                self.ttsc__send_data(bytes(pong_frame))
-                continue
-
-            # Unmask the payload if required (client to server MUST be masked)
-            decoded = bytearray(payload_length)
-            if masked:
-                for i in range(payload_length):
-                    decoded[i] = raw_payload[i] ^ masks[i % 4]
-            else:
-                decoded = bytearray(raw_payload)
-
-            # Send text frames (opcode 1) or binary frames (opcode 2) up to L3
-            if opcode in (0x1, 0x2):
-                if hasattr(self.base, 'ttse__on_l2_ws_data'):
-                    # Depending on your L3 implementation, you might want to decode text frames here
-                    # But providing the raw bytes/string up to L3 is safest.
-                    data_to_send = decoded.decode('utf-8', errors='ignore') if opcode == 0x1 else bytes(decoded)
-                    self.base.ttse__on_l2_ws_data(data_to_send)
-
-    # ==========================================
-    # CORE L1 COMMUNICATION
-    # ==========================================
-    def ttsc__send(self, data):
-        self.socket.ttsc__send(data)
-
-    def ttsc__send_data(self, data):
-        """Alternative naming used by WebSocket L3."""
-        self.socket.ttsc__send(data)
-
-    def ttse__on_connected(self):
-        if hasattr(self.base, 'ttse__on_connected'):
-            self.base.ttse__on_connected()
-
-    def ttse__on_connection_lost(self):
-        if hasattr(self.base, 'ttse__on_connection_lost'):
-            self.base.ttse__on_connection_lost()
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/ttL3HttpClientProtocol.py`
-```python
-from TaskTonic import ttTonic
-from .ttL2HttpParser import ttL2HttpParser
-
-class ttL3HttpClientProtocol(ttTonic):
-    """
-    L3 Protocol Session for outgoing HTTP client connections.
-    Builds the HTTP request strings and delegates parsed responses upward.
-    """
-
-    def __init__(self, connection=None, **kwargs):
-        super().__init__(**kwargs)
-
-        if connection is None:
-            raise ValueError("Connection must be provided")
-
-        self.connection = connection
-        self.parser = self.tt_mark_crucial(ttL2HttpParser(connection=self.connection))
-
-    def ttse__on_start(self):
-        self.log("L3 HTTP Client Session started.")
-
-    def ttse__on_connected(self):
-        if hasattr(self.base, 'ttse__on_connected'):
-            self.base.ttse__on_connected()
-
-    def ttse__on_connection_lost(self):
-        if hasattr(self.base, 'ttse__on_connection_lost'):
-            self.base.ttse__on_connection_lost()
-
-
-    def ttsc__send_get_request(self, path, extra_headers=None):
-        host = self.connection.get('host', 'localhost')
-        headers = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n"
-
-        if extra_headers:
-            for key, value in extra_headers.items():
-                headers += f"{key}: {value}\r\n"
-
-        headers += "\r\n"
-        self.parser.ttsc__send(headers.encode('utf-8'))
-
-    def ttsc__send_post_request(self, path, payload, extra_headers=None):
-        host = self.connection.get('host', 'localhost')
-        payload_bytes = payload.encode('utf-8')
-        content_length = len(payload_bytes)
-
-        headers = (
-            f"POST {path} HTTP/1.1\r\n"
-            f"Host: {host}\r\n"
-            f"Content-Length: {content_length}\r\n"
-            f"Connection: close\r\n"
-        )
-
-        if extra_headers:
-            for key, value in extra_headers.items():
-                headers += f"{key}: {value}\r\n"
-
-        headers += "\r\n"
-
-        full_request = headers.encode('utf-8') + payload_bytes
-        self.parser.ttsc__send(full_request)
-
-    def ttse__on_l2_http_response(self, status, headers, body):
-        if hasattr(self.base, 'ttse__on_http_response'):
-            self.base.ttse__on_http_response(status, headers, body)
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/ttL3HttpProtocol.py`
-```python
-import hashlib
-import base64
-from TaskTonic import ttTonic, ttTimerSingleShot
-from .ttL2HttpParser import ttL2HttpParser
-
-
-class ttL3HttpProtocol(ttTonic):
-    """
-    L3 Layer handling HTTP protocol, routing, and WebSocket upgrades.
-    Communicates upwards to L4 (base) directly via standard ttse__ events.
-
-    Mandatory L4 (Base) API Contract:
-    ---------------------------------
-    def ttse__on_http_get(self, path, headers): pass
-    def ttse__on_http_file(self, path, headers): pass
-    def ttse__on_http_post(self, path, headers, body): pass
-    def ttse__ws_connected(self, path): pass
-    def ttse__ws_disconnected(self, path): pass
-    def ttse__ws_rcv_data(self, path, data): pass
-    """
-
-    def __init__(self, connection=None, **kwargs):
-        super().__init__(**kwargs)
-        if connection.get('transport', '') != 'tcp':
-            raise ValueError('Connection transport must be tcp')
-        if connection.get('parser', '') != 'http':
-            raise ValueError('Parser must be http')
-
-
-        self.parser = self.tt_mark_crucial(ttL2HttpParser(connection))
-        self.socket_timeout = connection.get('timeout', (30_000, 5_000))
-        self.ws_path = None
-        self.timeout_timer = None
-        self.upgrade_headers = {}
-        self.to_state('http')
-
-    def ttse__on_start(self):
-        """Called automatically when the Tonic starts."""
-        pass
-
-    def ttse__on_connected(self):
-        if hasattr(self.base, 'ttse__on_connected'):
-            self.base.ttse__on_connected()
-
-    def ttse__on_connection_lost(self):
-        if hasattr(self.base, 'ttse__on_connection_lost'):
-            self.base.ttse__on_connection_lost()
-
-    # ==========================================
-    # STATE: HTTP
-    # ==========================================
-    def ttse_http__on_enter(self):
-        """Lifecycle hook executed automatically when entering the 'http' state."""
-        # Start the timeout timer for HTTP connections.
-        # Auto-binds to ttse__on_session_timeout due to the name parameter.
-        self.timeout_timer = ttTimerSingleShot(
-            seconds=self.socket_timeout[1],
-            name='session_timeout'
-        )
-
-    def ttse_http__on_l2_http_request(self, method, path, headers, body):
-        """Event specific to the 'http' state, triggered by L2."""
-        # Restart timer on every received data chunk to prevent timeout
-        if self.timeout_timer:
-            self.timeout_timer.restart()
-
-        if self._is_websocket_upgrade(headers):
-            self.ws_path = path
-            self.upgrade_headers = headers
-            self.to_state('websocket')
-            return
-
-        # Strict API Assumption: self.base implements these
-        if hasattr(self.base, 'ttse__on_http_req'):
-            self.base.ttse__on_http_req(method, path, headers, body)
-        else:
-            self.log("Base does not implement ttse__on_http_req")
-            self.ttsc_http__send_error(501, "Not Implemented")
-            self.finish()
-
-    def ttsc_http__send(self, data, status=200, headers=None):
-        """Command specific to sending data while in 'http' state."""
-        self._send_as_http_response(data, status, headers)
-
-    def ttsc_http__send_error(self, err_code, err_mess=None, data=None):
-        self._send_as_http_error(err_code, err_mess, data)
-
-    def ttse_http__on_session_timeout(self, _):
-        """Triggered when the HTTP socket is idle for too long."""
-        self.log("Session timed out due to inactivity.")
-        self.timeout_timer = None
-        self.finish()
-
-    def ttse_http__on_exit(self):
-        """Lifecycle hook executed automatically when exiting the 'http' state."""
-        if self.timeout_timer:
-            self.timeout_timer.finish()
-
-    # ==========================================
-    # STATE: WEBSOCKET
-    # ==========================================
-
-    def ttse_websocket__on_enter(self):
-        """
-        Lifecycle hook executed automatically when entering the 'websocket' state.
-        Handles the actual upgrade mechanics and disables HTTP timeouts.
-        """
-        # 1. Inform L2 parser to switch to WebSocket mode via a semantic command
-        self.parser.ttsc__upgrade_to_web_socket()
-
-        # 2. Construct and send the HTTP 101 Switching Protocols response
-        ws_key = self.upgrade_headers.get('sec-websocket-key', '')
-        magic_string = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        accept_hash = hashlib.sha1((ws_key + magic_string).encode('utf-8')).digest()
-        accept_key = base64.b64encode(accept_hash).decode('utf-8')
-
-        response = (
-            "HTTP/1.1 101 Switching Protocols\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Accept: {accept_key}\r\n\r\n"
-        )
-        self._send_as_http_response(response.encode('utf-8'))
-
-        # 3. Inform L4 base that upgrade is complete
-        self.base.ttse__ws_connected(self.ws_path)
-
-    def ttse_websocket__on_l2_ws_data(self, data):
-        """Event specific to the 'websocket' state."""
-        self.base.ttse__ws_rcv_data(self.ws_path, data)
-
-    def ttsc_websocket__send(self, data, status=200, headers=None):
-        """Command specific to sending data while in 'websocket' state."""
-        self._send_as_ws_frame(data)
-
-    def ttse_websocket__on_exit(self):
-        """Lifecycle hook executed automatically when exiting the 'websocket' state."""
-        self.base.ttse__ws_disconnected(self.ws_path)
-
-    # ==========================================
-    # HELPERS
-    # ==========================================
-
-    def _send_as_http_response(self, data, status=200, headers=None, status_msg=None):
-        """Format basic HTTP headers if missing and send to L2."""
-        if isinstance(data, str):
-            data = data.encode('utf-8')
-
-        if not data.startswith(b"HTTP/"):
-            # Use the provided status message, or fall back to a default
-            if status_msg is None:
-                status_msg = "OK" if status == 200 else "Status"
-
-            header_lines = [
-                f"HTTP/1.1 {status} {status_msg}",
-                f"Content-Length: {len(data)}"
-            ]
-
-            # Add dynamic headers
-            if headers and isinstance(headers, dict):
-                for key, val in headers.items():
-                    header_lines.append(f"{key}: {val}")
-
-            # Closing header
-            header_lines.append("\r\n")
-            header_str = "\r\n".join(header_lines)
-
-            data = header_str.encode('utf-8') + data
-
-        self.parser.ttsc__send(data)
-
-    def _send_as_http_error(self, err_code, err_mess=None, data=None):
-        """Format basic HTTP error response, inject default explanations and send to L2."""
-        http_status_codes = {
-            400: ("Bad Request", "The server cannot process the request due to a client error."),
-            401: ("Unauthorized", "Authentication is required and has failed or not yet been provided."),
-            403: ("Forbidden", "The client does not have access rights to the requested content."),
-            404: ("Not Found", "The server cannot find the requested resource."),
-            405: ("Method Not Allowed", "The request method is known but not supported by the target resource."),
-            408: ("Request Timeout", "The server would like to shut down this unused connection."),
-            409: ("Conflict", "The request conflicts with the current state of the server."),
-            429: ("Too Many Requests", "The client has sent too many requests in a given amount of time."),
-            500: ("Internal Server Error", "The server encountered an unexpected condition."),
-            501: ("Not Implemented",
-                  "The server does not support the functionality required to fulfill the request."),
-            502: ("Bad Gateway", "The server received an invalid response from the upstream server."),
-            503: ("Service Unavailable", "The server is currently unable to handle the request."),
-            504: ("Gateway Timeout", "The server did not receive a timely response from the upstream server.")
-        }
-
-        if err_code in http_status_codes:
-            default_mess, explanation = http_status_codes[err_code]
-        else:
-            default_mess = "Error"
-            explanation = "Error"
-
-        if err_mess is None:
-            err_mess = default_mess
-
-        if data is None:
-            # Build a helpful default body containing the explanation
-            data = f"{err_code} {err_mess}\n\nDetails: {explanation}"
-
-        # Delegate the actual formatting and packing entirely to _send_as_http_response
-        self._send_as_http_response(
-            data=data,
-            status=err_code,
-            headers={'Content-Type': 'text/plain'},
-            status_msg=err_mess
-        )
-
-    def _send_as_ws_frame(self, data):
-        """Format as a basic unmasked WebSocket text frame and send to L2."""
-        if isinstance(data, str):
-            data = data.encode('utf-8')
-
-        frame = bytearray()
-        frame.append(129)  # FIN bit set + Text frame opcode (0x1)
-
-        length = len(data)
-        if length <= 125:
-            frame.append(length)
-        elif length <= 65535:
-            frame.append(126)
-            frame.extend(length.to_bytes(2, 'big'))
-        else:
-            frame.append(127)
-            frame.extend(length.to_bytes(8, 'big'))
-
-        frame.extend(data)
-        self.parser.ttsc__send_data(bytes(frame))
-
-    def _is_websocket_upgrade(self, headers):
-        """Check if 'Upgrade' header requests 'websocket'."""
-        if headers:
-            upgrade_val = headers.get('upgrade', '').lower()
-            if upgrade_val == 'websocket':
-                return True
-        return False
-
-
-
-    
-```
-
-## `File: TaskTonic/ttTonicStore/ttConnect/ttTcpServer.py`
-```python
-from TaskTonic import ttTonic, ttLog
-from .ttL1TcpListener import ttL1TcpListener
-
-
-class ttTcpServer(ttTonic):
-    _tt_auto_finish_without_infusions = False
-    _simple_path_router = None
-
-    def __init__(
-        self,
-        host, port,
-        parser='http',
-        max_clients=-1, # no limit
-        max_os_listen=None, # None creates default 1 when max_clients == 1, else 511
-        timeout=None,
-        close_after_last_socket = False,
-        **kwargs
-    ):
-        super().__init__(**kwargs)
-
-        if isinstance(timeout, int):
-            timeout = (timeout, timeout)
-        elif isinstance(timeout, (tuple, list)):
-            timeout = (timeout[0], timeout[1])
-        else:
-            timeout = (30, 30)
-
-        self.connection = {
-            'role': 'server',
-            'transport': 'tcp',
-            'parser': parser,
-            'host': host,
-            'port': port,
-            'addr': (host, port),
-            'server': {
-                'max_clients': max_clients,
-                'max_os_listen': max_os_listen if max_os_listen is not None else 1 if max_clients == 1 else 511,
-                'close_after_last_socket': close_after_last_socket
-            },
-            'timeout': timeout,
-        }
-        self.listener = None
-
-    def ttse__on_start(self):
-        self.log(f"Init {self.connection['role']} server: {self.connection['host']}:{self.connection['port']}")
-        self.listener = ttL1TcpListener(connection=self.connection, on_new_sparkle=self.ttse__on_new_session)
-
-    def ttse__on_new_session(self, connection):
-        if hasattr(self.base, 'ttse__on_new_session'): # delegate to base server
-            self.base.ttse__on_new_session(connection)
-        else: # simple server, handles sessions events by itself
-            ttTcpSimpleSession(connection=connection, path_router=self._simple_path_router)
-
-
-class ttTcpSession(ttTonic):
-    def __init__(self, connection, path_router=None, **kwargs):
-        super().__init__(**kwargs)
-        self.connection = connection
-        if path_router is None and self.connection['parser'] == 'http':
-            self.path_router = {
-                'GET': {
-                    '/': 'ttse__on_http_get_file',
-                },
-            }
-        else:
-            self.path_router = path_router
-
-    def _ttss__tonic_startup(self):
-        super()._ttss__tonic_startup()
-
-        # add to system sparkle, this hold on_start clean
-        addr = self.connection['session']['addr']
-        self.log(f'New session {addr[0]}:{addr[1]}')
-        self.session = self.tt_mark_crucial(self._start_new_session(connection=self.connection))
-
-    def ttse__on_start(self):
-        pass
-
-    # == Session commands ===============================================================================
-    def ttsc__send(self, data, status=200, headers=None):
-        self.session.ttsc__send(data, status=status, headers=headers)
-
-    def ttsc__send_error(self, err_code, err_mess=None, data=None):
-        self.session.ttsc__send_error(err_code, err_mess, data)
-
-    # == Session api to handle ==========================================================================
-    # def ttse__on_http_get(self, path, headers): pass
-    # def ttse__on_http_post(self, path, headers, body): pass
-    # def ttse__ws_connected(self, path): pass
-    # def ttse__ws_disconnected(self, path): pass
-    # def ttse__ws_rcv_data(self, path, data): pass
-
-    # == Path router ====================================================================================
-    def ttse__on_http_req(self, method, path, headers, data):
-        if method not in self.path_router:
-            self.log(f'HTTP {method} not implemented')
-            self.ttsc__send_error(405)
-            self.ttsc__finish()
-            return
-
-        path_router = self.path_router[method]
-
-        # Scan the router for a matching prefix
-        for prefix, handler_name in path_router.items():
-            if path.startswith(prefix):
-                # Safely get the method from the base (MyServer)
-                handler_method = getattr(self, handler_name, getattr(self.base, handler_name, None))
-
-                if handler_method:
-                    self.log(f'HTTP {method} {path} -> {handler_name}')
-                    # Pass the method along so _routed_sparkle knows the exact signature required
-                    self._routed_sparkle(handler_method, method, path, headers, data)
-                    return
-
-        # No valid path found for method
-        self.log(f'HTTP {method} {path} not found')
-        self.ttsc__send_error(404)
-        self.ttsc__finish()
-
-    def _routed_sparkle(self, handler_method, method, path, headers, data):
-        # We explicitly check the HTTP method, NOT whether 'data' contains bytes
-        if method in ['POST', 'PUT', 'PATCH']:
-            handler_method(self, path, headers, data)
-        else:
-            handler_method(self, path, headers)
-
-
-    # == Helpers =====================================================================================
-    def _start_new_session(self, *args, **kwargs):
-        from .ttL3HttpProtocol import ttL3HttpProtocol
-        sessions = {
-            'http': ttL3HttpProtocol,
-            'transparent': None,
-            'str': None,
-            'dict': None,
-        }
-        session_type = sessions[self.connection['parser']]
-        return session_type(*args, **kwargs)
-
-
-class ttTcpSimpleSession(ttTcpSession):
-    # == Session api to handle ==========================================================================
-    #  adds session to api, to send back data
-
-    def ttse__ws_connected(self, path):
-        raise NotImplementedError('Simple server does not support WebSocket')
-
-    def ttse__ws_disconnected(self, path):
-        raise NotImplementedError('Simple server does not support WebSocket')
-
-    def ttse__ws_rcv_data(self, path, data):
-        raise NotImplementedError('Simple server does not support WebSocket')
-```
-
-## `File: TaskTonic/ttTonicStore/ttNetworking/__init__.py`
-```python
-from .ttSelectorService import SelectorService
-from .ttTcpSockets import TcpServer, TcpSocketHandler, TcpStrSocketHandler, TcpDictSocketHandler
-from .ttUdpSockets import UdpSocketHandler, UdpDictSocketHandler
-from .ttHttpSockets import HttpServerHandler, HttpClientHandler
-
-```
-
-## `File: TaskTonic/ttTonicStore/ttNetworking/ttHttpSockets.py`
-```python
-# TaskTonic/ttTonicStore/ttNetworking/ttHttpSockets.py
-
-from .ttTcpSockets import TcpSocketHandler
-
-
-class HttpServerHandler(TcpSocketHandler):
-    """
-    A lightweight, asynchronous HTTP server designed to receive
-    webhooks from local IoT devices (like Shelly buttons or relays).
-    """
-
-    def __init__(self, port=8080, **kwargs):
-        super().__init__(as_server=True, host='0.0.0.0', port=port, **kwargs)
-        self.request_buffer = b''
-
-    def rcv_data_conversion(self, bdata):
-        """
-        Parses the raw incoming TCP stream to extract the HTTP request line.
-        """
-        self.request_buffer += bdata
-
-        # Check if the HTTP headers are complete (identified by a double CRLF)
-        if b'\r\n\r\n' in self.request_buffer:
-            headers_raw, body = self.request_buffer.split(b'\r\n\r\n', 1)
-
-            # Decode the headers safely
-            header_text = headers_raw.decode('utf-8', errors='ignore')
-            header_lines = header_text.split('\r\n')
-
-            # The first line is the Request Line (e.g., "GET /relay/0?turn=on HTTP/1.1")
-            request_line = header_lines[0]
-            parts = request_line.split(' ')
-
-            if len(parts) >= 2:
-                method = parts[0]
-                url = parts[1]
-
-                # Send a standard HTTP 200 OK back to the device to close the transaction
-                response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
-                self._send(response)
-
-                # Reset the buffer for the next incoming request
-                self.request_buffer = b''
-
-                # Return the parsed data as a dictionary
-                return [{'method': method, 'url': url}]
-
-        return []
-
-class HttpClientHandler(TcpSocketHandler):
-    """
-    A lightweight, asynchronous HTTP client designed to send quick
-    commands to local IoT devices.
-    """
-
-    def __init__(self, host, port=80, **kwargs):
-        super().__init__(as_client=True, host=host, port=port, **kwargs)
-        self.target_host = host
-        # self.response_buffer = b''
-
-    def ttsc_connected__get(self, path="/"):
-        request = f"GET {path} HTTP/1.1\r\nHost: {self.target_host}\r\nConnection: close\r\n\r\n"
-        self.ttsc__send_data(request.encode('utf-8'))
-
-    def rcv_data_conversion(self, bdata):
-        return [{'body': bdata.decode('utf-8', errors='ignore')}]
-
-        self.response_buffer += bdata
-
-        # Nu zoeken we veilig in de gecombineerde buffer
-        if b'\r\n\r\n' in self.response_buffer:
-            headers, body = self.response_buffer.split(b'\r\n\r\n', 1)
-            res = [{'body': body.decode('utf-8', errors='ignore')}]
-            self.response_buffer = b''  # Reset na succes
-            return res
-
-        return []
-```
-
-## `File: TaskTonic/ttTonicStore/ttNetworking/ttSelectorService.py`
-```python
-# TaskTonic/ttTonicStore/ttNetworking/ttL0SelectorService.py
-
-from TaskTonic import ttCatalyst, ttSparkleStack
-import socket
-import selectors
-import threading
-import queue
-import time
-
-
-'''
-Designer Note: 
-The SelectorHandler is designed as a catalyst for both itself and the socket handlers. This ensures 
-that all 'sparkles' are executed from the same thread, which is required because Python's selectors 
-are not thread-safe by design.
-
-In the sparkling loop, we need to monitor both the catalyst queue and selector events. Since we 
-want to avoid polling (busy waiting), a adapted queue is created: MyNotifyingQueue. Putting data now 
-also signals a notification channel to trigger a selector event. This wakes up the loop, allowing 
-it to process the queue and execute the sparkles.
-'''
-
-
-class SelectorService(ttCatalyst):
-    """
-    The central engine for OS-level network I/O.
-    This Catalyst blocks on selectors.select() instead of a standard queue,
-    making it highly efficient for handling (thousands of) sockets.
-    """
-    # NEW SERVICE NAME to avoid conflicts with legacy code
-    _tt_is_service = 'networking_selector_service'
-    _tt_base_liquid = True
-
-    def __init__(self, *args, name=None, log_mode=None, **kwargs):
-        super().__init__(name, log_mode, dont_start_yet=True)
-
-        self.register_data = {}
-        self._queue_filled_notify_channel = None
-        self._queue_filled_notify_channel_read = None
-
-        # Startup notifier
-        self.selector = selectors.DefaultSelector()
-        self._queue_filled_notify_channel, self._queue_filled_notify_channel_read = socket.socketpair()
-        self._queue_filled_notify_channel.setblocking(False)
-        self._queue_filled_notify_channel_read.setblocking(False)
-
-        # Register the notification socket
-        self.selector.register(
-            self._queue_filled_notify_channel_read,
-            selectors.EVENT_READ,
-            (1, self._handle_queue_filled_notify_channel, None)
-        )
-        self.start_sparkling()
-
-    def _init_service(self, *args, context=None, **kwargs):
-        pass
-
-    def new_catalyst_queue(self):
-        class MyNotifyingQueue(queue.SimpleQueue):
-            def __init__(self, catalyst, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.catalyst = catalyst
-
-            def put(self, item):
-                super().put(item)
-                try:
-                    # Wake up the selector loop!
-                    self.catalyst._queue_filled_notify_channel.send(b'1')
-                except:
-                    pass
-
-        return MyNotifyingQueue(self)
-
-    def sparkle(self):
-        self.thread_id = threading.get_ident()
-        sp_stck = ttSparkleStack()
-        sp_stck.catalyst = self
-        self.sparkling = True
-        sparkles_in_queue = True
-
-        while self.sparkling:
-            reference = time.time()
-            next_timer_expire = 0.0
-
-            while next_timer_expire == 0.0:
-                if self.timers:
-                    next_timer_expire = self.timers[0].check_on_expiration(reference)
-                else:
-                    next_timer_expire = 60.0
-
-            if sparkles_in_queue:
-                next_timer_expire = 0.0
-
-            try:
-                # Block efficiently at the OS level
-                events = self.selector.select(timeout=next_timer_expire)
-
-                sp_stck.push(self, 'os_network_event')
-                for key, mask in events:
-                    sock = key.fileobj
-                    mode, rd_sparkle, wr_sparkle = key.data
-
-                    if mode == 1:  # Connection read/write (TCP or UDP data)
-                        if mask & selectors.EVENT_READ:
-                            # Check socket type to determine the correct read method
-                            if sock.type == socket.SOCK_DGRAM:
-                                try:
-                                    # UDP: Read datagram and capture sender address
-                                    data, addr = sock.recvfrom(65535)
-                                    if data:
-                                        # Queue the Sparkle with data AND address
-                                        rd_sparkle(data, addr)
-                                except OSError:
-                                    pass
-                            else:
-                                try:
-                                    # TCP: Read stream data
-                                    data = sock.recv(65536)
-                                except OSError:
-                                    data = b''
-
-                                # An empty byte string in TCP means the connection is closed
-                                if not data:
-                                    self.unregister(sock=sock)
-
-                                # Queue the Sparkle with just the data
-                                rd_sparkle(data)
-
-                        if mask & selectors.EVENT_WRITE:
-                            wr_sparkle()
-
-                    elif mode == 2:  # TCP server accept
-                        conn, addr = sock.accept()
-                        conn.setblocking(False)
-                        rd_sparkle(conn, addr)
-                sp_stck.pop()
-
-            except TimeoutError:
-                pass
-            except OSError as e:
-                if getattr(e, 'winerror', 0) == 10038:
-                    pass  # Bad file descriptor
-                else:
-                    raise e
-            except Exception:
-                raise
-
-            # Process pending TaskTonic Sparkles
-            try:
-                instance, sparkle, args, kwargs, sp_stck.source = self.catalyst_queue.get_nowait()
-                sp_name = sparkle.__name__
-                sp_stck.push(instance, sp_name)
-                instance._execute_sparkle(sparkle, *args, **kwargs)
-                sp_stck.pop()
-
-                sp_stck.source = (instance, sp_name)
-                while self.extra_sparkles:
-                    instance, sparkle, args, kwargs = self.extra_sparkles.pop(0)
-                    sp_stck.push(instance, sparkle.__name__)
-                    instance._execute_sparkle(sparkle, *args, **kwargs)
-                    sp_stck.pop()
-                sparkles_in_queue = True
-            except queue.Empty:
-                sparkles_in_queue = False
-
-        # Cleanup
-        self.selector.unregister(self._queue_filled_notify_channel_read)
-        self._queue_filled_notify_channel.close()
-        self._queue_filled_notify_channel_read.close()
-
-    def _handle_queue_filled_notify_channel(self, data):
-        pass  # Flush the dummy byte
-
-    def register(self, sock, context, mode=1, mask=None, rd=None, wr=None, rd_sparkle=None, wr_sparkle=None):
-        if sock is None: sock = context.comm_socket
-
-        if mask is None:
-            mask = 0
-            if rd is not None and rd: mask |= selectors.EVENT_READ
-            if wr is not None and wr: mask |= selectors.EVENT_WRITE
-            if mask == 0: mask = selectors.EVENT_READ
-
-        if rd_sparkle is None:
-            defaults_rd = ['ttse__on_socket_rd', 'ttse__on_udp_data', 'ttse__on_tcp_data']
-            for default_name in defaults_rd:
-                if hasattr(context, default_name):
-                    rd_sparkle = getattr(context, default_name)
-                    break
-            # Fail-fast alleen als we NU direct willen lezen en niets hebben gevonden
-            if mask & selectors.EVENT_READ and rd_sparkle is None:
-                raise RuntimeError(
-                    f"[{context.name}] Selector registration failed: Socket configured for "
-                    f"READ events, but no default method found."
-                )
-
-        if wr_sparkle is None:
-            defaults_wr = ['ttse__on_socket_wr', 'ttse__on_udp_wr', 'ttse__on_tcp_wr']
-            for default_name in defaults_wr:
-                if hasattr(context, default_name):
-                    wr_sparkle = getattr(context, default_name)
-                    break
-            if mask & selectors.EVENT_WRITE and wr_sparkle is None:
-                raise RuntimeError(
-                    f"[{context.name}] Selector registration failed: Socket configured for "
-                    f"WRITE events, but no default method found."
-                )
-
-        self.register_data[sock] = {'mask': mask, 'data': (mode, rd_sparkle, wr_sparkle)}
-        self.selector.register(sock, mask, (mode, rd_sparkle, wr_sparkle))
-
-    def unregister(self, sock=None):
-        try:
-            self.selector.unregister(sock)
-        except:
-            pass
-        try:
-            self.register_data.pop(sock)
-        except:
-            pass
-
-    def modify(self, sock, mask=None, rd=None, wr=None):
-        if mask is None:
-            mask = self.register_data[sock]['mask']
-            if rd is not None:
-                mask = mask & ~selectors.EVENT_READ | (selectors.EVENT_READ if rd else 0)
-            if wr is not None:
-                mask = mask & ~selectors.EVENT_WRITE | (selectors.EVENT_WRITE if wr else 0)
-
-        if mask == 0:
-            if self.register_data[sock]['mask'] != 0:
-                self.selector.unregister(sock)
-        else:
-            if self.register_data[sock]['mask'] == 0:
-                self.selector.register(sock, mask, self.register_data[sock]['data'])
-            else:
-                self.selector.modify(sock, mask, self.register_data[sock]['data'])
-        self.register_data[sock]['mask'] = mask
-
-    def _ttss__main_catalyst_finished(self):
-        pass
-```
-
-## `File: TaskTonic/ttTonicStore/ttNetworking/ttTcpSockets.py`
-```python
-import socket
-import errno
-import struct
-import pickle
-from TaskTonic import ttTonic, ttLog, ttTimerSingleShot
-from .ttSelectorService import SelectorService
-
-def _get_networking_selector_service():
-    from TaskTonic import ttLedger
-    ledger = ttLedger()
-    nss = ledger.get_service_by_name('networking_selector_service')
-    if not nss:
-        nss = SelectorService(catalyst=-1, log_mode=ttLog.QUIET)
-    return nss
-
-class TcpServer:
-    # Launching class for a TCP server
-    #   select the service depending on de host and port
-    def __new__(cls, port=-1, host='0.0.0.0', name=None, max_clients=1, on_new_sparkle=None, **kwargs):
-        if name is None:
-            name = f"tcp_server_{host.replace('.', '_').replace(':', '_')}:{port}"
-        return _TcpServer(port=port, host=host, name=name, max_clients=max_clients, on_new_sparkle=on_new_sparkle, **kwargs)
-
-    def __init__(self, port=-1, host='0.0.0.0', name=None, max_clients=1, on_new_sparkle=None, **kwargs):
-        pass
-
-
-class _TcpServer(ttTonic):
-    _tt_is_service = True
-
-    def __init__(self, port=-1, host='0.0.0.0', name=None, max_clients=1, on_new_sparkle=None, **kwargs):
-        nss = _get_networking_selector_service()
-        super().__init__(name=name, catalyst=nss.catalyst, **kwargs)
-
-        if port == -1:
-            raise ValueError("Port must be specified for server")
-
-        self.port = port
-        self.host = host
-        self.max_clients = max_clients
-        self.server_socket = None
-        self.socket_queue = []
-        self.socket_handler_queue = []
-        self.on_new_sparkle = on_new_sparkle
-
-    def _tt_post_init_action(self):
-        super()._tt_post_init_action()
-        self.selector_handler = SelectorService()
-
-    def _tt_init_service_base(self, base, *args, on_new_sparkle=None, **kwargs):
-        if isinstance(base, TcpSocketHandler):
-            self.ttse__on_new_socket_handler(base, on_new_sparkle)
-
-    def ttse__on_start(self):
-        self.log(f'Init server: {self.host}:{self.port}')
-        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server_socket.bind((self.host, self.port))
-        self.server_socket.listen(self.max_clients)
-        self.server_socket.setblocking(False)
-        self.to_state('server_wait_for_connection')
-        self.selector_handler.register(self.server_socket, self, rd=1, mode=2, rd_sparkle=self.ttse__on_new_connection)
-
-    def ttse__on_new_connection(self, conn, addr):
-        # check is base (ie a session manager) wants a notification on new connection
-        if self.on_new_sparkle: self.on_new_sparkle(addr)
-        if self.socket_handler_queue:
-            sh, on_new_sparkle = self.socket_handler_queue.pop(0)
-            self.log(f'New connection for {self.name}: {addr} to {sh.name}')
-            on_new_sparkle(conn, addr)
-        else:
-            self.log(f'New connection for {self.name}: {addr} in queue')
-            self.socket_queue.append((conn, addr))
-
-    def ttse__on_new_socket_handler(self, sh, on_new_sparkle=None):
-        if on_new_sparkle is None:
-            on_new_sparkle = getattr(sh, 'ttse__on_new_server_connection', None)
-            if on_new_sparkle is None:
-                on_new_sparkle = getattr(sh, f'ttse__on_new_{self.name}_connection', None)
-                if on_new_sparkle is None:
-                    raise RuntimeError(f'Handler {sh.name} does not have a sparkle to handle new server connection')
-
-        if self.socket_queue:
-            conn, addr = self.socket_queue.pop(0)
-            self.log(f'Queued connection for {self.name}: {addr} to {sh.name}')
-            on_new_sparkle(conn, addr)
-        else:
-            self.log(f'Queued socket handler for {self.name}: {sh.name}')
-            self.socket_handler_queue.append((sh, on_new_sparkle))
-
-    def ttse__on_finished(self):
-        self.selector_handler.unregister(sock=self.server_socket)
-        self.server_socket.close()
-        for conn, _ in self.socket_queue: conn.close()
-
-
-
-class TcpSocketHandler(ttTonic):
-    def __init__(self, as_server=None, as_client=None, use_server=None,
-                 host=None, port=None, **kwargs):
-
-        nss = _get_networking_selector_service()
-        super().__init__(catalyst=nss.catalyst, **kwargs)
-
-        self.comm_socket = None
-        self.comm_addr = None
-        self.retry = 0
-        self.rcv_buf = b''
-        self.send_buf = b''
-        self.buffering_send = False
-
-        self.host = host
-        self.port = port
-
-        self.server = None
-        if use_server is not None:
-            self.server = TcpServer(name=use_server)
-            self.as_server = True
-        elif as_server is not None and as_server:
-            if host is None or port is None:
-                raise ValueError('host and port must be specified when as_server is True')
-            self.server = TcpServer(host=host, port=port, max_clients=1)
-            self.as_server = True
-        elif as_client is not None and as_client:
-            self.as_server = False
-        else:
-            raise ValueError('Wrong configuration of as_server, as_client and use_server')
-
-    def _tt_post_init_action(self):
-        super()._tt_post_init_action()
-        self.selector_handler = SelectorService()
-
-    def ttse__on_start(self):
-        st_init = 'server_wait_for_connection' if self.as_server else 'init_client'
-        self.log(st_init)
-        self.to_state(st_init)
-        self.ttsc__start_init()
-
-    def ttse__on_enter(self):
-        if hasattr(self.base, 'ttse__on_socket_status'):
-            self.base.ttse__on_socket_status(self.get_active_state())
-
-    def ttse_server_wait_for_connection__on_new_server_connection(self, conn, addr):
-        self.comm_socket = conn
-        self.comm_addr = addr
-        self.to_state('connected')
-        self.selector_handler.register(self.comm_socket, self, rd=1)
-
-
-    def ttsc_init_client__start_init(self):
-        self.log(f'Init client: connect to {self.host}:{self.port}')
-        self.comm_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.comm_socket.setblocking(False)
-
-        try:
-            self.selector_handler.register(self.comm_socket, self, wr=1)
-            self.comm_socket.connect((self.host, self.port))
-        except BlockingIOError as e:
-            if e.errno == errno.EINPROGRESS or e.errno == errno.WSAEWOULDBLOCK:
-                self.to_state('client_wait_for_connection')
-                return
-            else:
-                raise e
-
-        self.comm_addr = f'{self.host}:{self.port}'
-        self.to_state('connected')
-        self.selector_handler.modify(self.comm_socket, rd=1, wr=0)
-
-    def ttse_client_wait_for_connection__on_socket_wr(self):
-        err = self.comm_socket.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-        if err:
-            import os
-            self.log(f"Connection failed: {os.strerror(err)}")
-            self.selector_handler.unregister(self.comm_socket)
-            self.comm_socket.close()
-            self.comm_socket = None
-
-            if self.retry > 3:
-                self.finish()
-            else:
-                self.retry += 1
-                self.to_state('wait_for_retry')
-            return
-
-        self.comm_addr = f'{self.host}:{self.port}'
-        self.to_state('connected')
-        self.selector_handler.modify(self.comm_socket, rd=1, wr=0)
-
-    def ttse_wait_for_retry__on_enter(self):
-        self.log("Scheduling connection retry in 2 seconds...")
-        ttTimerSingleShot(seconds=2, name='tm_retry')
-
-    def ttse_wait_for_retry__on_tm_retry(self, _):
-        self.log("Attempting to reconnect to the server...")
-        self.to_state('init_client')
-        self.ttsc__start_init()
-
-    def ttse_connected__on_enter(self):
-        if hasattr(self.base, 'ttse__on_socket_status'):
-            self.base.ttse__on_socket_status('connected')
-        if hasattr(self.base, 'ttse__on_socket_connected'):
-            self.base.ttse__on_socket_connected(self.comm_addr)
-
-    def ttse_connected__on_socket_rd(self, data):
-        if data:
-            for d in self.rcv_data_conversion(data):
-                self.base.ttse__on_socket_data(d)
-        else:
-            self.comm_socket = None
-            if hasattr(self.base, 'ttse__on_socket_status'):
-                self.base.ttse__on_socket_status('disconnected')
-
-            if hasattr(self.base, 'ttse__on_disconnected'):
-                self.base.ttse__on_disconnected()
-
-            self.finish()
-
-    def ttse_connected__on_socket_wr(self):
-        self._send(self.send_buf)
-
-    def ttsc_connected__send_data(self, data):
-        bdata = self.send_data_conversion(data)
-        if self.buffering_send:
-            self.send_buf += bdata
-        else:
-            self._send(bdata)
-
-    def _send(self, bdata):
-        try:
-            sent = self.comm_socket.send(bdata)
-        except BlockingIOError:
-            sent = 0
-
-        if sent == len(bdata):
-            self.send_buf = b''
-            self.buffering_send = False
-            self.selector_handler.modify(self.comm_socket, wr=0)
-        else:
-            self.send_buf = bdata[sent:]
-            self.buffering_send = True
-            self.selector_handler.modify(self.comm_socket, wr=1)
-
-    def ttse_connected__on_exit(self):
-        self.log(f'Disconnected from {self.comm_addr}')
-
-    def send_data_conversion(self, bdata):
-        return bdata
-
-    def rcv_data_conversion(self, bdata):
-        return [bdata]
-
-    def ttse__on_finished(self):
-        """Cleanup socket resources before allowing the tonic to complete."""
-        if hasattr(self.base, 'ttse__on_socket_finished'):
-            self.base.ttse__on_socket_finished()
-
-        if hasattr(self.base, 'ttse__on_socket_status'):
-            self.base.ttse__on_socket_status('finished')
-
-        if self.comm_socket:
-            self.selector_handler.unregister(sock=self.comm_socket)
-            self.comm_socket.close()
-            self.comm_socket = None
-
-
-class TcpStrSocketHandler(TcpSocketHandler):
-    def send_data_conversion(self, str_data):
-        if not isinstance(str_data, str):
-            raise TypeError('Data must be a string')
-        return str_data.encode('utf-8')
-
-    def rcv_data_conversion(self, bdata):
-        return [bdata.decode('utf-8', errors='replace')]
-
-
-class TcpDictSocketHandler(TcpSocketHandler):
-    def send_data_conversion(self, dict_data):
-        if not isinstance(dict_data, dict):
-            raise TypeError('Data must be a dict')
-        pdict = pickle.dumps(dict_data)
-        return b'' + struct.pack('!I', len(pdict)) + pdict
-
-    def rcv_data_conversion(self, bdata):
-        dicts = []
-        self.rcv_buf += bdata
-        while len(self.rcv_buf) > 4:
-            plen = struct.unpack('!I', self.rcv_buf[:4])[0]
-            if len(self.rcv_buf) < plen + 4:
-                break
-            dicts.append(pickle.loads(self.rcv_buf[4:plen + 4]))
-            self.rcv_buf = self.rcv_buf[plen + 4:]
-        return dicts
-```
-
-## `File: TaskTonic/ttTonicStore/ttNetworking/ttUdpSockets.py`
-```python
-# TaskTonic/ttTonicStore/ttNetworking/ttUdpSockets.py
-
-import socket
-import pickle
-from TaskTonic import ttTonic, ttLog
-from .ttSelectorService import SelectorService
-
-
-class UdpSocketHandler(ttTonic):
-    """
-    A lightweight, connectionless UDP handler.
-    Ideal for fast, local smart home communication (e.g., WiZ Bulbs).
-    """
-
-    def __init__(self, host='0.0.0.0', port=0, as_server=False, **kwargs):
-        from TaskTonic import ttLedger
-        ledger = ttLedger()
-
-        # REQUEST THE SERVICE
-        srv = ledger.get_service_by_name('networking_selector_service')
-        if not srv:
-            srv = SelectorService(log_mode=ttLog.QUIET)
-
-        super().__init__(catalyst=srv.catalyst, **kwargs)
-
-        self.host = host
-        self.port = port
-        self.as_server = as_server
-        self.selector_handler = SelectorService()
-        self.sock = None
-
-    def ttse__on_start(self):
-        self.log(f'Initializing UDP socket on {self.host}:{self.port}')
-
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setblocking(False)
-
-        if self.as_server:
-            # Bind to a specific port to listen for incoming datagrams
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.sock.bind((self.host, self.port))
-            self.log(f'UDP Server listening on port {self.port}')
-        else:
-            self.sock.bind(('0.0.0.0', 0))
-            allocated_port = self.sock.getsockname()[1]
-            self.log(f'UDP Client bound to ephemeral port {allocated_port}')
-
-        # Mode 1 means it's a standard Read/Write connection (not an 'accept' server)
-        self.selector_handler.register(
-            self.sock,
-            self,
-            rd=1,
-            mode=1,
-            rd_sparkle=self.ttse__on_udp_receive
-        )
-        self.to_state('ready')
-
-    def ttse_ready__on_enter(self):
-        if hasattr(self.base, 'ttse__on_socket_status'):
-            self.base.ttse__on_socket_status('udp_ready')
-
-    def ttse_ready__on_udp_receive(self, data, addr):
-        """
-        Since the SelectorHandler passes raw bytes, we need to extract
-        both the data and the sender's address.
-        Note: The standard TCP logic in SelectorHandler only reads data,
-        not the address. We need to slightly adjust our approach.
-        """
-        # Read the full datagram directly from the socket
-        try:
-            payload = self.rcv_data_conversion(data)
-
-            # Pass the data and the origin address up to the parent Tonic
-            if hasattr(self.base, 'ttse__on_udp_data'):
-                self.base.ttse__on_udp_data(payload, addr)
-
-        except BlockingIOError:
-            pass
-        except Exception as e:
-            self.log(f"UDP Receive Error: {e}")
-
-    def ttsc_ready__send_data(self, data, target_addr):
-        """
-        Sends a UDP datagram to a specific address.
-        :param data: The payload (dict, str, etc.)
-        :param target_addr: Tuple (IP, Port)
-        """
-        bdata = self.send_data_conversion(data)
-        try:
-            self.sock.sendto(bdata, target_addr)
-        except Exception as e:
-            self.log(f"UDP Send Error to {target_addr}: {e}")
-
-    def ttse__on_finished(self):
-        if hasattr(self.base, 'ttse__on_socket_status'):
-            self.base.ttse__on_socket_status('finished')
-
-        if self.sock:
-            self.selector_handler.unregister(sock=self.sock)
-            self.sock.close()
-
-    # --- Conversion Methods (Override these in subclasses) ---
-
-    def send_data_conversion(self, data):
-        """Override to customize serialization (e.g., Pickle, JSON)."""
-        return data
-
-    def rcv_data_conversion(self, bdata):
-        """Override to customize deserialization."""
-        return bdata
-
-
-class UdpDictSocketHandler(UdpSocketHandler):
-    """A UDP handler specifically for transmitting Python dictionaries via Pickle."""
-
-    def send_data_conversion(self, dict_data):
-        if not isinstance(dict_data, dict):
-            raise TypeError('Data must be a dict')
-        return pickle.dumps(dict_data)
-
-    def rcv_data_conversion(self, bdata):
-        try:
-            return pickle.loads(bdata)
-        except Exception as e:
-            self.log(f"Pickle decode error: {e}")
-            return None
 ```
 

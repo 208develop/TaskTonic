@@ -353,105 +353,105 @@ class ttDistillerTrace:
                 return True
         return False
 
-        # =========================================================================
-        # 4. DOCUMENT, SCREEN LOG & MERMAID DELEGATION (ttDistillerTraceDoc)
-        # =========================================================================
-        def create_doc(self, title=None):
-            """Creates a fluent ttDistillerTraceDoc instance bound to this trace."""
-            resolved_title = f"Test Report: {self.scenario_name}" if title is None else title
-            return ttDistillerTraceDoc(self, title=resolved_title)
+    # =========================================================================
+    # 4. DOCUMENT, SCREEN LOG & MERMAID DELEGATION (ttDistillerTraceDoc)
+    # =========================================================================
+    def create_doc(self, title=None):
+        """Creates a fluent ttDistillerTraceDoc instance bound to this trace."""
+        resolved_title = f"Test Report: {self.scenario_name}" if title is None else title
+        return ttDistillerTraceDoc(self, title=resolved_title)
 
-        def to_screen_log(self, colored=False, font_size=8):
-            """Returns the trace formatted as a ttScreenPrinter log string."""
-            return ttDistillerTraceDoc.format_screen_log(
-                self,
-                colored=colored,
-                font_size=font_size,
-            )
+    def to_screen_log(self, colored=False, font_size=8):
+        """Returns the trace formatted as a ttScreenPrinter log string."""
+        return ttDistillerTraceDoc.format_screen_log(
+            self,
+            colored=colored,
+            font_size=font_size,
+        )
 
-        def to_mermaid_sequence(
-                self,
-                tonics=None,
-                tonic_order=None,
-                include_states=True,
-                include_logs=True,
-                include_probes=False,
-                include_steps=True,
-                include_system_sparkles=False,
-        ):
-            """Generates a Mermaid sequenceDiagram from this trace."""
-            target_trace = self.for_tonics(*tonics) if tonics else self
-            return ttDistillerTraceDoc.format_mermaid_sequence(
-                target_trace,
-                tonics=tonics,
-                tonic_order=tonic_order,
-                include_states=include_states,
-                include_logs=include_logs,
-                include_probes=include_probes,
-                include_steps=include_steps,
-                include_system_sparkles=include_system_sparkles,
-                step_reports=self._step_reports,
-            )
+    def to_mermaid_sequence(
+            self,
+            tonics=None,
+            tonic_order=None,
+            include_states=True,
+            include_logs=True,
+            include_probes=False,
+            include_steps=True,
+            include_system_sparkles=False,
+    ):
+        """Generates a Mermaid sequenceDiagram from this trace."""
+        target_trace = self.for_tonics(*tonics) if tonics else self
+        return ttDistillerTraceDoc.format_mermaid_sequence(
+            target_trace,
+            tonics=tonics,
+            tonic_order=tonic_order,
+            include_states=include_states,
+            include_logs=include_logs,
+            include_probes=include_probes,
+            include_steps=include_steps,
+            include_system_sparkles=include_system_sparkles,
+            step_reports=self._step_reports,
+        )
 
-        def to_mermaid_states(
-                self,
-                tonic_name,
-                layers=None,
-                layer=None,
-                separate_layers=False,
-                label_mode="count",
-                max_numbers=6,
-        ):
-            """Generates a deduplicated Mermaid stateDiagram-v2 for 'tonic_name'."""
-            return ttDistillerTraceDoc.format_mermaid_states(
-                self,
-                tonic_name,
-                layers=layers,
-                layer=layer,
-                separate_layers=separate_layers,
-                label_mode=label_mode,
-                max_numbers=max_numbers,
-            )
+    def to_mermaid_states(
+            self,
+            tonic_name,
+            layers=None,
+            layer=None,
+            separate_layers=False,
+            label_mode="count",
+            max_numbers=6,
+    ):
+        """Generates a deduplicated Mermaid stateDiagram-v2 for 'tonic_name'."""
+        return ttDistillerTraceDoc.format_mermaid_states(
+            self,
+            tonic_name,
+            layers=layers,
+            layer=layer,
+            separate_layers=separate_layers,
+            label_mode=label_mode,
+            max_numbers=max_numbers,
+        )
 
-        def to_mermaid_state_sequence(
-                self,
-                tonic_name,
-                layers=None,
-                separate_layers=False,
-                numbered=False,
-        ):
-            """Generates a chronological Mermaid state sequenceDiagram for 'tonic_name'."""
-            return ttDistillerTraceDoc.format_mermaid_state_sequence(
-                self,
-                tonic_name,
-                layers=layers,
-                separate_layers=separate_layers,
-                numbered=numbered,
-            )
+    def to_mermaid_state_sequence(
+            self,
+            tonic_name,
+            layers=None,
+            separate_layers=False,
+            numbered=False,
+    ):
+        """Generates a chronological Mermaid state sequenceDiagram for 'tonic_name'."""
+        return ttDistillerTraceDoc.format_mermaid_state_sequence(
+            self,
+            tonic_name,
+            layers=layers,
+            separate_layers=separate_layers,
+            numbered=numbered,
+        )
 
-        def to_mermaid_state_timeline(
-                self,
-                tonic_name,
-                layers=None,
-                fallback_to_sequence=False,
-                numbered=False,
-        ):
-            """Generates a non-overlapping Mermaid Gantt state timeline for 'tonic_name'."""
-            return ttDistillerTraceDoc.format_mermaid_state_timeline(
-                self,
-                tonic_name,
-                layers=layers,
-                fallback_to_sequence=fallback_to_sequence,
-                numbered=numbered,
-            )
+    def to_mermaid_state_timeline(
+            self,
+            tonic_name,
+            layers=None,
+            fallback_to_sequence=False,
+            numbered=False,
+    ):
+        """Generates a non-overlapping Mermaid Gantt state timeline for 'tonic_name'."""
+        return ttDistillerTraceDoc.format_mermaid_state_timeline(
+            self,
+            tonic_name,
+            layers=layers,
+            fallback_to_sequence=fallback_to_sequence,
+            numbered=numbered,
+        )
 
-        def to_mermaid_timeline(self, probe_name, tonic_name=None):
-            """Generates a Mermaid xychart-beta timeline for 'probe_name'."""
-            return ttDistillerTraceDoc.format_mermaid_timeline(
-                self,
-                probe_name,
-                tonic_name=tonic_name,
-            )
+    def to_mermaid_timeline(self, probe_name, tonic_name=None):
+        """Generates a Mermaid xychart-beta timeline for 'probe_name'."""
+        return ttDistillerTraceDoc.format_mermaid_timeline(
+            self,
+            probe_name,
+            tonic_name=tonic_name,
+        )
 
-        def __len__(self):
-            return len(self._traces)
+    def __len__(self):
+        return len(self._traces)

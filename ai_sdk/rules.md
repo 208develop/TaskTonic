@@ -150,4 +150,4 @@ Core events deliver lightweight `ttParcel` subclasses (`ttTimerParcel`, `ttStore
 - **Line Length:** Maximum **120 characters** per line.
 - **`if` Statement Formatting:** Never place statements on the same line after an `if` colon; always put the body on a new indented line.
 - **Zero Dependency Bloat:** Keep core TaskTonic modules pure Python standard library. Place production extensions in `ttCraft` and experimental modules in `ttLab`.
-- **Clean File IO:** Write generated Markdown/text reports with `encoding="utf-8"` and `newline="\n"`.    
+- **Clean File IO:** Write generated Markdown/text reports with `encoding="utf-8"` and `newline="\n"`.

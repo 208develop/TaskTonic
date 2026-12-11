@@ -1,4 +1,4 @@
-# TaskTonic Examples
+# TaskTonic examples
 
 ## `File: examples/device_client_scenarios.md`
 # DeviceClient Live Scenario Report
@@ -1156,6 +1156,7 @@ if __name__ == '__main__':
     print((app.ledger.sdump()))
 
 
+
 ```
 
 ## `File: examples/kladblok.py`
@@ -1251,6 +1252,7 @@ class DeviceClient(ttTonic):
     def _write_to_device(self, data):
         # Replace with real device/network write
         pass
+
 ```
 
 ## `File: examples/performance_measure.py`
@@ -1337,6 +1339,7 @@ if __name__ == '__main__':
     print(f'duration =     {(Primary._stopped - Primary._started):.3f}')
     print(f'sparkles/sec = {(Primary._times*2)/(Primary._stopped - Primary._started):.2f}')
     print(40*'-='+'-')
+
 
 
 
@@ -2011,6 +2014,2122 @@ if __name__ == "__main__":
     main()
 ```
 
+## `File: examples/ui_pyside_demo.py`
+```python
+# examples/demo_pyside_lab.py
+from datetime import datetime
+import random
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from TaskTonic import (
+    ttFormula,
+    ttShutdownMode,
+    ttStore,
+    ttStoreCollector,
+    ttStoreParcel,
+    ttStoreWatch,
+    ttTimerRepeat,
+    ttTimerSingleShot,
+    ttTonic,
+)
+from TaskTonic.ttCraft.ttPySide import ttPysideCatalyst, ttPysideTonic
+
+
+THEMES = {
+    "light": (
+        "QMainWindow, QWidget { background: #f4f6f8; color: #1d242b; font-size: 13px; }"
+        "QGroupBox { font-weight: bold; border: 1px solid #cfd8e3; border-radius: 6px; "
+        "margin-top: 10px; padding-top: 8px; }"
+        "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
+        "QPushButton { background: #ffffff; border: 1px solid #b8c4d0; border-radius: 4px; "
+        "padding: 6px 12px; }"
+        "QPushButton:hover { background: #e8eef5; }"
+        "QPushButton:disabled { color: #9aa5b1; background: #edf1f5; }"
+        "QPlainTextEdit { background: #ffffff; border: 1px solid #cfd8e3; border-radius: 4px; }"
+    ),
+    "dark": (
+        "QMainWindow, QWidget { background: #1c2128; color: #e6edf3; font-size: 13px; }"
+        "QGroupBox { font-weight: bold; border: 1px solid #373e47; border-radius: 6px; "
+        "margin-top: 10px; padding-top: 8px; }"
+        "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
+        "QPushButton { background: #2d333b; border: 1px solid #444c56; border-radius: 4px; "
+        "padding: 6px 12px; color: #e6edf3; }"
+        "QPushButton:hover { background: #373e47; }"
+        "QPushButton:disabled { color: #636e7b; background: #22272e; }"
+        "QPlainTextEdit { background: #14181d; border: 1px solid #373e47; border-radius: 4px; }"
+    ),
+}
+
+
+# =============================================================================
+# 1. Background Worker Tonic (Runs on its own Catalyst thread)
+# =============================================================================
+class SensorSimulator(ttTonic):
+    """Simulates a 10 Hz temperature sensor on a dedicated background Catalyst."""
+
+    _tt_flavor = {
+        "catalyst": {
+            "name": "SensorCatalyst",
+            "shutdown_mode": ttShutdownMode.DEPLETING,
+        },
+    }
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.temp_node = self.store.at("sensor/temp")
+        self.batch_state_node = self.store.at("batch/state")
+        self.current_temp = 24.0
+
+    def ttse__on_start(self):
+        self.temp_node.set(self.current_temp)
+        ttTimerRepeat(seconds=0.1, name="sample")
+
+    def ttse__on_tmr_sample(self):
+        batch_state = self.batch_state_node.get(default="idle")
+        if batch_state == "running":
+            target = 78.0
+            step = 0.65
+        elif batch_state == "paused":
+            target = 45.0
+            step = 0.25
+        else:
+            target = 24.0
+            step = 0.50
+
+        delta = (target - self.current_temp) * 0.08
+        noise = random.uniform(-0.35, 0.35)
+        self.current_temp = max(18.0, min(95.0, self.current_temp + delta + noise * step))
+        self.temp_node.set(round(self.current_temp, 2))
+
+
+# =============================================================================
+# 2. Temperature Panel UI Tonic (Throttled telemetry via ttStoreCollector)
+# =============================================================================
+class TemperaturePanelTonic(ttPysideTonic):
+    expected_widgets = {
+        "lbl_temp": QLabel,
+        "lbl_avg": QLabel,
+        "lbl_alarm": QLabel,
+        "lbl_limit": QLabel,
+        "sld_limit": QSlider,
+    }
+
+    class View(QGroupBox):
+        def __init__(self, parent=None):
+            super().__init__("Live Reactor Telemetry (Background Catalyst)", parent)
+            layout = QVBoxLayout(self)
+
+            top_row = QHBoxLayout()
+            self.lbl_temp = QLabel("Temp: --.- C", self)
+            self.lbl_avg = QLabel("Avg (20): --.- C", self)
+            self.lbl_alarm = QLabel("OK", self)
+            self.lbl_alarm.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lbl_alarm.setFixedWidth(110)
+
+            top_row.addWidget(self.lbl_temp)
+            top_row.addWidget(self.lbl_avg)
+            top_row.addStretch()
+            top_row.addWidget(self.lbl_alarm)
+
+            limit_row = QHBoxLayout()
+            self.lbl_limit = QLabel("Alarm limit: 65 C", self)
+            self.sld_limit = QSlider(Qt.Orientation.Horizontal, self)
+            self.sld_limit.setRange(35, 90)
+            self.sld_limit.setValue(65)
+
+            limit_row.addWidget(self.lbl_limit)
+            limit_row.addWidget(self.sld_limit)
+
+            layout.addLayout(top_row)
+            layout.addLayout(limit_row)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.temp_node = self.store.at("sensor/temp")
+        self.limit_node = self.store.at("sensor/limit")
+        self.log_node = self.store.at("log/event")
+        self.alarm_limit = 65.0
+        self.last_temp = 24.0
+        self.in_alarm = False
+
+    def ttse__on_start(self):
+        self.alarm_limit = float(self.view.sld_limit.value())
+        self.limit_node.set(self.alarm_limit)
+        self._update_alarm_badge()
+
+        # Pull sensor stream at 4 Hz with a 20-sample sliding window
+        ttStoreCollector(
+            self.temp_node,
+            name="temp_feed",
+            pulse=True,
+            mode="periodic",
+            interval=0.25,
+            maxlen=20,
+            drain=False,
+            only_if_changed=True,
+            trigger_now=True,
+        )
+
+    def ttqt__sld_limit__valueChanged(self, value: int):
+        self.alarm_limit = float(value)
+        self.view.lbl_limit.setText(f"Alarm limit: {value} C")
+        self.limit_node.set(self.alarm_limit)
+        self._update_alarm_badge()
+
+    def ttse__on_store_temp_feed(self, parcel: ttStoreParcel):
+        if parcel.val is None:
+            return
+
+        self.last_temp = float(parcel.val)
+        avg_val = parcel.avg(window=20)
+        if avg_val is None:
+            avg_val = self.last_temp
+
+        self.view.lbl_temp.setText(f"Temp: {self.last_temp:5.1f} C")
+        self.view.lbl_avg.setText(f"Avg (20): {avg_val:5.1f} C")
+        self._update_alarm_badge()
+
+    def _update_alarm_badge(self):
+        is_high = self.last_temp >= self.alarm_limit
+        if is_high:
+            self.view.lbl_alarm.setText("OVER LIMIT")
+            self.view.lbl_alarm.setStyleSheet(
+                "background: #c93c37; color: #ffffff; font-weight: bold; "
+                "border-radius: 4px; padding: 4px 8px;"
+            )
+            if not self.in_alarm:
+                self.in_alarm = True
+                self.log_node.set(
+                    f"ALARM: Temperature {self.last_temp:.1f} C exceeded "
+                    f"limit {self.alarm_limit:.0f} C"
+                )
+        else:
+            self.view.lbl_alarm.setText("NORMAL")
+            self.view.lbl_alarm.setStyleSheet(
+                "background: #2f855a; color: #ffffff; font-weight: bold; "
+                "border-radius: 4px; padding: 4px 8px;"
+            )
+            if self.in_alarm:
+                self.in_alarm = False
+                self.log_node.set(
+                    f"Temperature returned to normal ({self.last_temp:.1f} C)"
+                )
+
+
+# =============================================================================
+# 3. Batch Process Panel UI Tonic (State-driven buttons & non-blocking timer)
+# =============================================================================
+class BatchPanelTonic(ttPysideTonic):
+    expected_widgets = {
+        "lbl_state": QLabel,
+        "progress_bar": QProgressBar,
+        "btn_start": QPushButton,
+        "btn_pause": QPushButton,
+        "btn_stop": QPushButton,
+    }
+
+    class View(QGroupBox):
+        def __init__(self, parent=None):
+            super().__init__("Batch Brewer (State Machine)", parent)
+            layout = QVBoxLayout(self)
+
+            self.lbl_state = QLabel("State: IDLE", self)
+            self.progress_bar = QProgressBar(self)
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+
+            btn_row = QHBoxLayout()
+            self.btn_start = QPushButton("Start Batch", self)
+            self.btn_pause = QPushButton("Pause", self)
+            self.btn_stop = QPushButton("Stop", self)
+
+            btn_row.addWidget(self.btn_start)
+            btn_row.addWidget(self.btn_pause)
+            btn_row.addWidget(self.btn_stop)
+
+            layout.addWidget(self.lbl_state)
+            layout.addWidget(self.progress_bar)
+            layout.addLayout(btn_row)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.state_node = self.store.at("batch/state")
+        self.log_node = self.store.at("log/event")
+        self.progress = 0
+
+    def ttse__on_start(self):
+        ttTimerRepeat(seconds=0.1, name="tick")
+        self.to_state("idle")
+
+    # --- State: IDLE ---
+    def ttse_idle__on_enter(self):
+        self.progress = 0
+        self.view.progress_bar.setValue(0)
+        self.view.lbl_state.setText("State: IDLE")
+        self.view.btn_start.setText("Start Batch")
+        self.view.btn_start.setEnabled(True)
+        self.view.btn_pause.setEnabled(False)
+        self.view.btn_stop.setEnabled(False)
+        self.state_node.set("idle")
+
+    def ttqt_idle__btn_start__clicked(self):
+        self.log_node.set("Batch started")
+        self.to_state("running")
+
+    # --- State: RUNNING ---
+    def ttse_running__on_enter(self):
+        self.view.lbl_state.setText("State: RUNNING")
+        self.view.btn_start.setEnabled(False)
+        self.view.btn_pause.setEnabled(True)
+        self.view.btn_stop.setEnabled(True)
+        self.state_node.set("running")
+
+    def ttse_running__on_tmr_tick(self):
+        self.progress += 2
+        if self.progress >= 100:
+            self.view.progress_bar.setValue(100)
+            self.log_node.set("Batch completed successfully (100%)")
+            self.to_state("idle")
+            return
+
+        self.view.progress_bar.setValue(self.progress)
+
+    def ttqt_running__btn_pause__clicked(self):
+        self.log_node.set(f"Batch paused at {self.progress}%")
+        self.to_state("paused")
+
+    def ttqt_running__btn_stop__clicked(self):
+        self.log_node.set(f"Batch aborted at {self.progress}%")
+        self.to_state("idle")
+
+    # --- State: PAUSED ---
+    def ttse_paused__on_enter(self):
+        self.view.lbl_state.setText(f"State: PAUSED ({self.progress}%)")
+        self.view.btn_start.setText("Resume")
+        self.view.btn_start.setEnabled(True)
+        self.view.btn_pause.setEnabled(False)
+        self.view.btn_stop.setEnabled(True)
+        self.state_node.set("paused")
+
+    def ttqt_paused__btn_start__clicked(self):
+        self.log_node.set("Batch resumed")
+        self.to_state("running")
+
+    def ttqt_paused__btn_stop__clicked(self):
+        self.log_node.set("Paused batch reset to idle")
+        self.to_state("idle")
+
+
+# =============================================================================
+# 4. Main Window Tonic (Hosts child views, theme toggle & safe close guard)
+# =============================================================================
+class MainWindowTonic(ttPysideTonic):
+    expected_widgets = {
+        "lbl_warning": QLabel,
+        "log_box": QPlainTextEdit,
+        "btn_theme": QPushButton,
+        "btn_quit": QPushButton,
+    }
+
+    class View(QMainWindow):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setWindowTitle("TaskTonic v0.3 - PySide6 Lab Demo")
+            self.resize(520, 480)
+
+            central = QWidget(self)
+            layout = QVBoxLayout(central)
+
+            self.lbl_warning = QLabel("", self)
+            self.lbl_warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lbl_warning.setStyleSheet(
+                "background: #b7791f; color: #ffffff; font-weight: bold; "
+                "border-radius: 4px; padding: 6px;"
+            )
+            self.lbl_warning.hide()
+
+            self.temp_panel = TemperaturePanelTonic.get_view(central, name="TempPanel")
+            self.batch_panel = BatchPanelTonic.get_view(central, name="BatchPanel")
+
+            self.log_box = QPlainTextEdit(self)
+            self.log_box.setReadOnly(True)
+            self.log_box.setMaximumBlockCount(200)
+
+            footer = QHBoxLayout()
+            self.btn_theme = QPushButton("Switch to Dark Theme", self)
+            self.btn_quit = QPushButton("Quit", self)
+            footer.addWidget(self.btn_theme)
+            footer.addStretch()
+            footer.addWidget(self.btn_quit)
+
+            layout.addWidget(self.lbl_warning)
+            layout.addWidget(self.temp_panel)
+            layout.addWidget(self.batch_panel)
+            layout.addWidget(self.log_box)
+            layout.addLayout(footer)
+
+            self.setCentralWidget(central)
+            self.setStyleSheet(THEMES["light"])
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.theme = "light"
+        self._close_timer = None
+
+    def ttse__on_start(self):
+        self.to_state("clean")
+
+        ttStoreWatch(
+            self.store.at("batch/state"),
+            name="batch_state",
+            trigger_now=True,
+        )
+        ttStoreWatch(
+            self.store.at("log/event"),
+            name="log_event",
+            pulse=True,
+        )
+
+        # FIFO: runs after child panels completed startup and initial sync
+        self._tts__present()
+
+    def _tts__present(self):
+        self._append_log("Lab UI ready. Start a batch to watch the reactor heat up.")
+        self.view.show()
+
+    def ttse__on_store_batch_state(self, parcel: ttStoreParcel):
+        if parcel.val == "running":
+            self.to_state("busy")
+        else:
+            self.to_state("clean")
+
+    def ttse__on_store_log_event(self, parcel: ttStoreParcel):
+        if parcel.val:
+            self._append_log(str(parcel.val))
+
+    def ttqt__btn_theme__clicked(self):
+        if self.theme == "light":
+            self.theme = "dark"
+            self.view.btn_theme.setText("Switch to Light Theme")
+        else:
+            self.theme = "light"
+            self.view.btn_theme.setText("Switch to Dark Theme")
+
+        self.view.setUpdatesEnabled(False)
+        self.view.setStyleSheet(THEMES[self.theme])
+        self.view.setUpdatesEnabled(True)
+
+    def ttqt__btn_quit__clicked(self):
+        # Route Quit button through the same close guard as the window 'X'
+        self.view.close()
+
+    # --- Non-blocking close guard when a batch is active ---
+    def ttse_clean__on_enter(self):
+        self.view.lbl_warning.hide()
+
+    def ttse_busy__on_enter(self):
+        self.view.lbl_warning.hide()
+
+    def ttse_busy__on_close_event(self):
+        self._append_log("Close intercepted: batch is running.")
+        self.to_state("confirm_close")
+
+    def ttse_confirm_close__on_enter(self):
+        self.view.lbl_warning.setText(
+            "Batch is still running! Click Close again within 3s to force exit."
+        )
+        self.view.lbl_warning.show()
+        self._close_timer = ttTimerSingleShot(seconds=3.0, name="close_timeout")
+
+    def ttse_confirm_close__on_close_event(self):
+        self.finish()
+
+    def ttse_confirm_close__on_tmr_close_timeout(self):
+        self.to_state("busy")
+
+    def ttse_confirm_close__on_exit(self):
+        if self._close_timer is not None:
+            self._close_timer.stop()
+            self._close_timer = None
+
+    def _append_log(self, message: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.view.log_box.appendPlainText(f"[{ts}] {message}")
+
+
+# =============================================================================
+# 5. Application Formula
+# =============================================================================
+class LabDemoApp(ttFormula):
+    _tt_flavor = {
+        "catalyst": {
+            "name": "MainCatalyst",
+            "type": ttPysideCatalyst,
+            "shutdown_mode": ttShutdownMode.DEPLETING,
+        },
+    }
+
+    def creating_formula(self):
+        return {
+            "tasktonic/project/name": "PYSIDE LAB DEMO",
+            "tasktonic/distiller": "logging",
+            "tasktonic/distiller/output": "screen_text",
+            "tasktonic/distiller/log_default": "QUIET",
+        }
+
+    def creating_starting_tonics(self):
+        SensorSimulator(name="SensorSim")
+        MainWindowTonic(name="MainWin", crucial=True)
+
+
+if __name__ == "__main__":
+    LabDemoApp.brew().sparkle()
+```
+
+## `File: examples/ui_pyside_demo_extended.md`
+# Design Process: From Demo 1 to Demo 2 (Real-Time Scrolling Trend Graph)
+
+This document describes how `examples/ui_pyside_demo.py` (Demo 1) was extended into `examples/ui_pyside_demo_extended.py` (Demo 2) with a real-time left-scrolling trend view, historical alarm bands, and three time-zoom levels—covering the starting baseline, what was reused vs. modified, the options considered, technical trade-offs, and the final solutions.
+
+---
+
+## 1. Starting Point: Existing Temperature Setup, Reuse & Changes
+
+Before adding the scrolling trend graph, `examples/ui_pyside_demo.py` already had a decoupled temperature pipeline built around `ttStore("lab")`. Keeping that separation intact meant most of the existing application could be carried over directly.
+
+### What Was Already in Place (Temperature in `ui_pyside_demo.py`)
+
+* **`SensorSimulator` (`SensorCatalyst`):** A background Tonic running at 10 Hz, calculating reactor temperature from `batch/state` and publishing readings to `ttStore("lab").at("sensor/temp")`.
+* **`TemperaturePanelTonic` (`MainCatalyst`):** A UI Tonic consuming `sensor/temp` at 4 Hz via a 20-sample `ttStoreCollector` to display the live temperature (`lbl_temp`), rolling average (`lbl_avg`), and `NORMAL` / `OVER LIMIT` badge (`lbl_alarm`), while logging alarm transitions to `log/event`.
+* **Alarm Limit Slider (`sld_limit`):** Already located in `TemperaturePanelTonic`, publishing every slider change (`35–90 C`) to `ttStore("lab").at("sensor/limit")`.
+
+### What Was Reused Unchanged
+
+* **`SensorSimulator`:** Kept completely untouched; the background producer does not know or care that a second UI consumer is now plotting its stream.
+* **`BatchPanelTonic`:** Kept completely untouched.
+* **Existing `ttStore("lab")` Paths:** Both `sensor/temp` and `sensor/limit` were already published in Demo 1, so the new trend view could subscribe directly to existing data without altering any producer logic.
+* **`TemperaturePanelTonic` Logic:** The 4 Hz numeric readout collector, 20-sample average calculation, alarm badge styling, event logging, and slider handler all remained intact.
+* **Dependencies & Core UI Layer:** Still pure `PySide6` + `TaskTonic` (`ttPysideCatalyst` / `ttPysideTonic`), with no external charting libraries added.
+
+### What Had to Be Modified or Added
+
+* **New `TemperatureGraphTonic` + `_TrendCanvas`:** Built as a self-contained child UI Tonic owning the 20 FPS scroll clock, `(timestamp, temp, limit)` ringbuffer, `QPainter` rendering, historical alarm bands, and 3 zoom states (`15s`, `45s`, `120s`).
+* **`TemperaturePanelTonic.View` (Minimal Layout Update):** Added `TemperatureGraphTonic.get_view(self, name="TempGraph")` and inserted it into the vertical layout directly between the temperature row and the alarm-limit slider.
+* **`MainWindowTonic` & Themes:** Published the active theme name to `ttStore("lab").at("ui/theme")` so the custom `QPainter` canvas follows Light/Dark switches, added `:checked` QSS styling for the zoom buttons, and increased the initial window size to `580×660`.
+
+---
+
+## 2. Objectives & Functional Extensions
+
+Demo 1 demonstrated the core `ttPySide` integration: a background Catalyst (`SensorSimulator` at 10 Hz), a 4 Hz `ttStoreCollector` for numeric labels, a state-driven `BatchPanel`, live theme switching, and a non-blocking close guard.
+
+Demo 2 adds four functional requirements:
+
+1. Place a graph view directly below the temperature row plotting both the **temperature** and the **alarm-slider threshold**.
+2. Feed the newest readings in on the **right side** while the time window scrolls smoothly **to the left**.
+3. Render a subtle **green/red background tint** reflecting the alarm status across time.
+4. Introduce **three time-zoom levels** (`15s`, `45s`, `120s`) to inspect both the rapid heating of a single batch and the broader trend across multiple cycles.
+
+---
+
+## 3. Architectural Decisions & Trade-Offs
+
+### Decision 1: Extending `TemperaturePanelTonic` vs. a Dedicated `TemperatureGraphTonic`
+
+* **Option A — Place everything inside `TemperaturePanelTonic`:**
+  Add the canvas widget directly to `TemperaturePanelTonic.View` and handle rendering, sample history, and zoom states alongside the numeric labels and slider.
+  * *Drawback:* `TemperaturePanelTonic` takes on two separate responsibilities and two different refresh rates (4 Hz for readable numeric text vs. 20 FPS for smooth scrolling). Its state machine also becomes tied up with zoom states.
+* **Option B (Chosen) — A separate child UI Tonic `TemperatureGraphTonic` via `get_view()`:**
+  `TemperaturePanelTonic.View` simply embeds `TemperatureGraphTonic.get_view(self, name="TempGraph")` beneath the temperature row.
+  * *Benefit:* Follows TaskTonic's core principle of *One Task, One Field of View*. `TempGraph` owns its ringbuffer, 20 FPS collector, zoom state machine, and `QPainter` rendering logic. `ttPysideTonic._hydrate_children()` automatically attaches `TempGraph` beneath `TempPanel` in `ttLedger`, requiring no changes to `SensorSimulator` or `BatchPanelTonic`:
+
+```text
+LabDemo2App
+ ├── SensorSim (SensorCatalyst - 10 Hz)
+ └── MainWin [CRUCIAL] (MainCatalyst - PySide6)
+      ├── TempPanel (4 Hz numeric labels & slider)
+      │    └── TempGraph (20 FPS scrolling canvas & zoom states)
+      └── BatchPanel (state machine for batch process)
+```
+
+---
+
+### Decision 2: Rendering Engine — `QtCharts` / `pyqtgraph` / `QGraphicsView` vs. Custom `QPainter`
+
+* **Option A — External plotting library (`PySide6.QtCharts` or `pyqtgraph`):**
+  Quick to put a basic line chart on screen, but introduces extra dependencies, makes per-interval alarm background bands awkward, and hides the underlying TaskTonic rendering pattern behind library-specific APIs.
+* **Option B — `QGraphicsView` / `QGraphicsScene`:**
+  Well suited for thousands of individually interactive items with click/drag behavior, but for a continuously shifting time series it adds overhead moving or recreating scene items every frame.
+* **Option C (Chosen) — Thin `_TrendCanvas(QWidget)` + synchronous `QPainter` callback on the Tonic:**
+  `_TrendCanvas` contains only ~25 lines of Qt code (`wheelEvent` → `zoom_step` signal, and `paintEvent` → call to `self._paint_cb(painter, rect)`). All data and drawing logic live in `TemperatureGraphTonic._paint_canvas()`.
+  * *Why this stays thread-safe and flicker-free:* Qt invokes `paintEvent` on the UI thread *between* `_pump_ui_slice()` turns of `ttPysideCatalyst`. Because the Tonic is not mid-Sparkle during painting, `self.points`, `self.window_sec`, and `self.alarm_limit` can be read without locks, and Qt coalesces multiple `update()` calls within one refresh into a single repaint.
+
+---
+
+### Decision 3: Data Flow & Scroll Clock — `ttStoreWatch` + `ttTimerRepeat` vs. Single `ttStoreCollector`
+
+The sensor produces data at **10 Hz** (every 100 ms), whereas **20 FPS** (every 50 ms) produces noticeably smoother leftward scrolling.
+
+* **Option A — `ttStoreWatch` on `sensor/temp` + separate `ttTimerRepeat(seconds=0.05)`:**
+  Workable, but requires two Drops on `TempGraph`: one for incoming readings and one to advance the time axis. During bursts from the background Catalyst, `ttStoreWatch` could also push individual Sparkles per sample.
+* **Option B (Chosen) — One `ttStoreCollector` with `mode="periodic"`, `interval=0.05`, `drain=True`, `only_if_changed=False`:**
+  Combining `only_if_changed=False` with `drain=True` lets a single Drop serve two roles at once:
+  1. **Lock-free sample drainer:** Incoming readings from `SensorCatalyst` accumulate in the collector's ringbuffer without waking the UI queue on every write.
+  2. **20 FPS scroll clock:** Even on intermediate 50 ms ticks with no new reading (`parcel.count == 0`), the collector still fires with the updated `parcel.timestamp`, keeping the time axis scrolling smoothly.
+  * *Burst handling:* If multiple readings arrive within a single 50 ms window (`len(parcel.samples) > 1`), their timestamps are linearly distributed across `(prev_now, parcel.timestamp]` so points do not stack on the same X pixel.
+  * *Immediate slider feedback:* For `sensor/limit`, a direct `ttStoreWatch` (`mode="immediate"`) is used instead so dragging the slider triggers an immediate `update()` without waiting up to 50 ms.
+
+---
+
+### Decision 4: Pixel-Based Scrolling vs. Time-Based X-Axis & Zoom Levels
+
+* **Option A — Fixed pixel step per sample (index-based):**
+  Easy to draw (`x = width - idx * dx`), but breaks down once **time-based zoom levels** are introduced or when the sensor cadence varies. Historical slider changes also drift out of sync with wall time.
+* **Option B (Chosen) — Time-based X-axis with a `(timestamp, temp, limit)` ringbuffer:**
+  Each sample is stored as a `(ts, temp, alarm_limit)` tuple in `self.points = deque(maxlen=2500)`—large enough to hold over 120 seconds at 10 Hz plus slider step entries.
+  * The X coordinate maps directly from the active zoom window $W$:
+    $$x(t) = x_{\text{left}} + \frac{t - (t_{\text{now}} - W)}{W} \cdot \text{width}$$
+  * **Zoom levels (`15s` / `45s` / `120s`):** A single demo batch lasts 5 seconds (50 ticks of 0.1 s), with heating and cooling spanning roughly 15–25 seconds. As a result, `15s` gives a close-up of a single cycle, `45s` frames 2 to 3 cycles, and `120s` shows the longer-term trend.
+  * **Zoom as a TaskTonic State Machine:** The three zoom levels are modeled as states (`zoom_15`, `zoom_45`, `zoom_120`). Each `on_enter` hook sets `self.window_sec`, `self.grid_step_sec`, and button `checked` states. Mouse-wheel events (`ttqt_<state>__canvas__zoom_step`) transition directly to the adjacent zoom level per state without `if/elif` index tracking.
+  * **Pruning anchor (`_prune_old_points`):** Points older than `now - 120s - 2s` are trimmed from the left of the `deque`, keeping one anchor point just past the left edge so the curve and background band stay continuous all the way to the left border.
+
+---
+
+### Decision 5: Alarm Background & Scrolling Slider Threshold
+
+* **Option A — Tint the entire canvas with the current alarm state:**
+  Simple (a single `fillRect`), but you lose visibility into *when* and *how long* the system was in alarm as soon as the temperature drops back down.
+* **Option B (Chosen) — Historical green/red alarm bands with run-length merging + scrolling threshold steps:**
+  1. Because every stored `(ts, temp, limit)` tuple captures the alarm limit active at that moment, the canvas knows whether `temp >= limit` held for every historical interval.
+  2. When the user moves the slider, `ttse__on_store_graph_limit` appends two points at `now_ts` (`old limit` → `new limit`), drawing a crisp rectangular step on the dashed amber line that scrolls leftward over time.
+  3. **Paint optimization:** Rather than issuing up to 1,200 separate background rectangles at `120s` zoom, `_paint_alarm_bands()` merges adjacent intervals sharing the same `is_alarm` state (*run-length merging*), typically reducing background drawing to 1–5 `fillRect` calls per frame.
+
+---
+
+### Decision 6: Live Theme Synchronization to `QPainter`
+
+In Demo 1, calling `self.view.setStyleSheet(THEMES[self.theme])` on `MainWindowTonic` was sufficient because standard Qt widgets inherit QSS styles automatically. A custom `QPainter` canvas, however, draws with explicit `QColor` values.
+
+* **Solution:** `MainWindowTonic` publishes the active theme to `ttStore("lab").at("ui/theme")`. `TemperatureGraphTonic` subscribes via `ttStoreWatch(..., trigger_now=True)` and selects the matching `GRAPH_PALETTES[self.theme]` (light or dark, including tuned alpha values for the green/red alarm bands)—keeping `MainWin` and `TempGraph` decoupled without direct widget references.
+
+---
+
+### Decision 7: Safe Teardown of the `paintEvent` Callback
+
+When the window closes, Qt schedules widget deletion via `deleteLater()` while the Tonic completes its shutdown lifecycle. To prevent a trailing `paintEvent` from invoking a finishing Tonic, `TemperatureGraphTonic.ttse__on_finishing()` explicitly detaches the callback via `if self.view_alive: self.view.canvas.set_paint_callback(None)`.
+
+---
+
+## 4. Summary of Changes vs. Demo 1
+
+| Component | Demo 1 (`ui_pyside_demo.py`) | Demo 2 (`ui_pyside_demo_extended.py`) |
+| :--- | :--- | :--- |
+| **`SensorSimulator`** | 10 Hz writes to `sensor/temp` | Unchanged |
+| **`BatchPanelTonic`** | State-driven batch progress | Unchanged |
+| **`TemperaturePanelTonic`** | Temp readout row + alarm slider | Inserts `TemperatureGraphTonic.get_view(self, name="TempGraph")` between the temp row and slider |
+| **`TemperatureGraphTonic`** | — | New: 20 FPS `ttStoreCollector`, `(ts, temp, limit)` ringbuffer, `QPainter` trend + alarm bands, 3 zoom states (`15s`/`45s`/`120s`) via buttons and mouse wheel |
+| **`MainWindowTonic`** | Local QSS theme on `MainWin` | Publishes `ui/theme` to `ttStore("lab")`, styles `:checked` buttons, and resizes initial window to `580×660` |
+| **Dependencies** | `PySide6` + `TaskTonic` only | Unchanged (no extra plotting libraries required) |
+
+---
+
+## `File: examples/ui_pyside_demo_extended.py`
+```python
+# examples/demo_pyside_lab_2.py
+from collections import deque
+from datetime import datetime
+import random
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from TaskTonic import (
+    ttFormula,
+    ttShutdownMode,
+    ttStore,
+    ttStoreCollector,
+    ttStoreParcel,
+    ttStoreWatch,
+    ttTimerRepeat,
+    ttTimerSingleShot,
+    ttTonic,
+)
+from TaskTonic.ttCraft.ttPySide import ttPysideCatalyst, ttPysideTonic
+
+
+THEMES = {
+    "light": (
+        "QMainWindow, QWidget { background: #f4f6f8; color: #1d242b; font-size: 13px; }"
+        "QGroupBox { font-weight: bold; border: 1px solid #cfd8e3; border-radius: 6px; "
+        "margin-top: 10px; padding-top: 8px; }"
+        "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
+        "QPushButton { background: #ffffff; border: 1px solid #b8c4d0; border-radius: 4px; "
+        "padding: 5px 10px; }"
+        "QPushButton:hover { background: #e8eef5; }"
+        "QPushButton:checked { background: #2b6cb0; color: #ffffff; border-color: #2b6cb0; }"
+        "QPushButton:disabled { color: #9aa5b1; background: #edf1f5; }"
+        "QPlainTextEdit { background: #ffffff; border: 1px solid #cfd8e3; border-radius: 4px; }"
+    ),
+    "dark": (
+        "QMainWindow, QWidget { background: #1c2128; color: #e6edf3; font-size: 13px; }"
+        "QGroupBox { font-weight: bold; border: 1px solid #373e47; border-radius: 6px; "
+        "margin-top: 10px; padding-top: 8px; }"
+        "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }"
+        "QPushButton { background: #2d333b; border: 1px solid #444c56; border-radius: 4px; "
+        "padding: 5px 10px; color: #e6edf3; }"
+        "QPushButton:hover { background: #373e47; }"
+        "QPushButton:checked { background: #3182ce; color: #ffffff; border-color: #63b3ed; }"
+        "QPushButton:disabled { color: #636e7b; background: #22272e; }"
+        "QPlainTextEdit { background: #14181d; border: 1px solid #373e47; border-radius: 4px; }"
+    ),
+}
+
+GRAPH_PALETTES = {
+    "light": {
+        "bg": QColor("#ffffff"),
+        "border": QColor("#cfd8e3"),
+        "grid": QColor("#e2e8f0"),
+        "axis_text": QColor("#4a5568"),
+        "ok_band": QColor(47, 133, 90, 34),
+        "alarm_band": QColor(201, 60, 55, 44),
+        "temp_line": QColor("#1a6ed8"),
+        "limit_line": QColor("#d97706"),
+    },
+    "dark": {
+        "bg": QColor("#14181d"),
+        "border": QColor("#373e47"),
+        "grid": QColor("#2a313a"),
+        "axis_text": QColor("#9aa5b1"),
+        "ok_band": QColor(56, 161, 105, 42),
+        "alarm_band": QColor(229, 62, 62, 56),
+        "temp_line": QColor("#63b3ed"),
+        "limit_line": QColor("#f6ad55"),
+    },
+}
+
+
+# =============================================================================
+# 1. Background Worker Tonic (Runs on its own Catalyst thread)
+# =============================================================================
+class SensorSimulator(ttTonic):
+    """Simulates a 10 Hz temperature sensor on a dedicated background Catalyst."""
+
+    _tt_flavor = {
+        "catalyst": {
+            "name": "SensorCatalyst",
+            "shutdown_mode": ttShutdownMode.DEPLETING,
+        },
+    }
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.temp_node = self.store.at("sensor/temp")
+        self.batch_state_node = self.store.at("batch/state")
+        self.current_temp = 24.0
+
+    def ttse__on_start(self):
+        self.temp_node.set(self.current_temp)
+        ttTimerRepeat(seconds=0.1, name="sample")
+
+    def ttse__on_tmr_sample(self):
+        batch_state = self.batch_state_node.get(default="idle")
+        if batch_state == "running":
+            target = 78.0
+            step = 0.65
+        elif batch_state == "paused":
+            target = 45.0
+            step = 0.25
+        else:
+            target = 24.0
+            step = 0.50
+
+        delta = (target - self.current_temp) * 0.08
+        noise = random.uniform(-0.35, 0.35)
+        self.current_temp = max(18.0, min(95.0, self.current_temp + delta + noise * step))
+        self.temp_node.set(round(self.current_temp, 2))
+
+
+# =============================================================================
+# 2. Scrolling Temperature Graph UI Tonic (Custom QPainter + 3 Time Zoom Levels)
+# =============================================================================
+class _TrendCanvas(QWidget):
+    """Thin paintable widget delegating rendering to its bound TemperatureGraphTonic."""
+
+    zoom_step = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._paint_cb = None
+        self.setMinimumHeight(155)
+        self.setToolTip("Scroll mouse wheel to zoom time axis (15s / 45s / 120s)")
+
+    def set_paint_callback(self, callback):
+        self._paint_cb = callback
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta > 0:
+            self.zoom_step.emit(1)
+        elif delta < 0:
+            self.zoom_step.emit(-1)
+        event.accept()
+
+    def paintEvent(self, event):
+        if self._paint_cb is None:
+            return
+        painter = QPainter(self)
+        try:
+            self._paint_cb(painter, event.rect())
+        finally:
+            painter.end()
+
+
+class TemperatureGraphTonic(ttPysideTonic):
+    """
+    Scrolling trend view plotting temperature and alarm-limit history over time.
+    Newest values enter on the right and scroll smoothly to the left, with soft
+    green/red background bands indicating historical alarm status and 3 zoom levels.
+    """
+
+    expected_widgets = {
+        "canvas": _TrendCanvas,
+        "btn_zoom_15": QPushButton,
+        "btn_zoom_45": QPushButton,
+        "btn_zoom_120": QPushButton,
+    }
+
+    Y_MIN = 15.0
+    Y_MAX = 95.0
+    MAX_WINDOW_SEC = 120.0
+
+    class View(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            layout = QVBoxLayout(self)
+            layout.setContentsMargins(0, 4, 0, 4)
+            layout.setSpacing(4)
+
+            header = QHBoxLayout()
+            self.lbl_legend = QLabel("Trend: Temp (blue) | Alarm limit (amber)", self)
+            self.btn_zoom_15 = QPushButton("15s", self)
+            self.btn_zoom_45 = QPushButton("45s", self)
+            self.btn_zoom_120 = QPushButton("120s", self)
+
+            for btn in (self.btn_zoom_15, self.btn_zoom_45, self.btn_zoom_120):
+                btn.setCheckable(True)
+                btn.setFixedWidth(48)
+
+            header.addWidget(self.lbl_legend)
+            header.addStretch()
+            header.addWidget(self.btn_zoom_15)
+            header.addWidget(self.btn_zoom_45)
+            header.addWidget(self.btn_zoom_120)
+
+            self.canvas = _TrendCanvas(self)
+
+            layout.addLayout(header)
+            layout.addWidget(self.canvas)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.temp_node = self.store.at("sensor/temp")
+        self.limit_node = self.store.at("sensor/limit")
+        self.theme_node = self.store.at("ui/theme")
+
+        # Stores (timestamp, temperature, alarm_limit) tuples covering > 120s at 10 Hz
+        self.points = deque(maxlen=2500)
+        self.window_sec = 15.0
+        self.grid_step_sec = 5.0
+        self.now_ts = 0.0
+        self.last_temp = None
+        self.alarm_limit = 65.0
+        self.theme = "light"
+
+    def ttse__on_start(self):
+        self.now_ts = self.catalyst.now()
+        init_limit = self.limit_node.get()
+        if init_limit is not None:
+            self.alarm_limit = float(init_limit)
+
+        init_temp = self.temp_node.get()
+        if init_temp is not None:
+            self.last_temp = float(init_temp)
+            self.points.append((self.now_ts, self.last_temp, self.alarm_limit))
+
+        self.view.canvas.set_paint_callback(self._paint_canvas)
+
+        # 20 FPS collector acts as both lock-free sample drainer and smooth scroll clock
+        ttStoreCollector(
+            self.temp_node,
+            name="graph_feed",
+            pulse=True,
+            mode="periodic",
+            interval=0.05,
+            maxlen=50,
+            drain=True,
+            only_if_changed=False,
+        )
+        ttStoreWatch(self.limit_node, name="graph_limit", trigger_now=True)
+        ttStoreWatch(self.theme_node, name="graph_theme", trigger_now=True)
+
+        self.to_state("zoom_15")
+
+    def ttse__on_finishing(self):
+        if self.view_alive:
+            self.view.canvas.set_paint_callback(None)
+
+    # --- Zoom Level States (15s / 45s / 120s) ---
+    def _apply_zoom(self, window_sec: float, grid_step_sec: float, active_btn: QPushButton):
+        self.window_sec = window_sec
+        self.grid_step_sec = grid_step_sec
+        for btn in (
+            self.view.btn_zoom_15,
+            self.view.btn_zoom_45,
+            self.view.btn_zoom_120,
+        ):
+            btn.setChecked(btn is active_btn)
+        self.view.canvas.update()
+
+    def ttse_zoom_15__on_enter(self):
+        self._apply_zoom(15.0, 5.0, self.view.btn_zoom_15)
+
+    def ttse_zoom_45__on_enter(self):
+        self._apply_zoom(45.0, 15.0, self.view.btn_zoom_45)
+
+    def ttse_zoom_120__on_enter(self):
+        self._apply_zoom(120.0, 30.0, self.view.btn_zoom_120)
+
+    def ttqt__btn_zoom_15__clicked(self):
+        self.to_state("zoom_15")
+
+    def ttqt__btn_zoom_45__clicked(self):
+        self.to_state("zoom_45")
+
+    def ttqt__btn_zoom_120__clicked(self):
+        self.to_state("zoom_120")
+
+    def ttqt_zoom_15__canvas__zoom_step(self, direction: int):
+        if direction < 0:
+            self.to_state("zoom_45")
+
+    def ttqt_zoom_45__canvas__zoom_step(self, direction: int):
+        if direction > 0:
+            self.to_state("zoom_15")
+        elif direction < 0:
+            self.to_state("zoom_120")
+
+    def ttqt_zoom_120__canvas__zoom_step(self, direction: int):
+        if direction > 0:
+            self.to_state("zoom_45")
+
+    # --- Reactive Store Handlers ---
+    def ttse__on_store_graph_theme(self, parcel: ttStoreParcel):
+        if parcel.val in GRAPH_PALETTES:
+            self.theme = parcel.val
+            if self.view_alive:
+                self.view.canvas.update()
+
+    def ttse__on_store_graph_limit(self, parcel: ttStoreParcel):
+        if parcel.val is None:
+            return
+        new_limit = float(parcel.val)
+        now = self.catalyst.now()
+        self.now_ts = max(self.now_ts, now)
+
+        # Record a sharp step in the limit trace so slider adjustments stay visible in history
+        if self.last_temp is not None and new_limit != self.alarm_limit:
+            self.points.append((self.now_ts, self.last_temp, self.alarm_limit))
+            self.points.append((self.now_ts, self.last_temp, new_limit))
+
+        self.alarm_limit = new_limit
+        if self.view_alive:
+            self.view.canvas.update()
+
+    def ttse__on_store_graph_feed(self, parcel: ttStoreParcel):
+        prev_now = self.now_ts
+        self.now_ts = max(self.now_ts, parcel.timestamp)
+
+        if parcel.count > 0 and parcel.samples:
+            valid_samples = [float(v) for v in parcel.samples if v is not None]
+            n = len(valid_samples)
+            if n == 1:
+                self.last_temp = valid_samples[0]
+                self.points.append((self.now_ts, self.last_temp, self.alarm_limit))
+            elif n > 1:
+                span = max(0.0, self.now_ts - prev_now)
+                for idx, val in enumerate(valid_samples, start=1):
+                    ts = prev_now + (span * idx / n)
+                    self.last_temp = val
+                    self.points.append((ts, val, self.alarm_limit))
+
+        self._prune_old_points()
+        if self.view_alive:
+            self.view.canvas.update()
+
+    def _prune_old_points(self):
+        # Keep one anchor point before the widest zoom edge so bands/lines reach the left border
+        cutoff = self.now_ts - self.MAX_WINDOW_SEC - 2.0
+        while len(self.points) > 2 and self.points[1][0] < cutoff:
+            self.points.popleft()
+
+    # --- Synchronous QPainter Renderer (Invoked by _TrendCanvas.paintEvent) ---
+    def _paint_canvas(self, painter: QPainter, rect):
+        palette = GRAPH_PALETTES.get(self.theme, GRAPH_PALETTES["light"])
+
+        w = rect.width()
+        h = rect.height()
+        plot_left = 40.0
+        plot_right = float(w - 10)
+        plot_top = 10.0
+        plot_bottom = float(h - 22)
+        plot_w = plot_right - plot_left
+        plot_h = plot_bottom - plot_top
+
+        painter.fillRect(rect, palette["bg"])
+        if plot_w <= 10.0 or plot_h <= 10.0:
+            return
+
+        t_right = self.now_ts
+        t_left = t_right - self.window_sec
+
+        def map_x(ts: float) -> float:
+            ratio = (ts - t_left) / self.window_sec
+            return plot_left + ratio * plot_w
+
+        def map_y(val: float) -> float:
+            clamped = max(self.Y_MIN, min(self.Y_MAX, val))
+            ratio = (clamped - self.Y_MIN) / (self.Y_MAX - self.Y_MIN)
+            return plot_bottom - ratio * plot_h
+
+        plot_rect = QRectF(plot_left, plot_top, plot_w, plot_h)
+
+        # 1. Alarm status background bands (merged runs for minimal paint calls)
+        painter.save()
+        painter.setClipRect(plot_rect)
+        self._paint_alarm_bands(painter, palette, t_left, t_right, plot_top, plot_h, map_x)
+        painter.restore()
+
+        # 2. Grid lines & axis labels
+        axis_font = QFont(painter.font())
+        axis_font.setPointSize(8)
+        painter.setFont(axis_font)
+
+        grid_pen = QPen(palette["grid"], 1.0)
+        text_pen = QPen(palette["axis_text"])
+
+        for temp_tick in (30, 50, 70, 90):
+            y_pos = map_y(float(temp_tick))
+            painter.setPen(grid_pen)
+            painter.drawLine(QPointF(plot_left, y_pos), QPointF(plot_right, y_pos))
+            painter.setPen(text_pen)
+            painter.drawText(
+                QRectF(0.0, y_pos - 8.0, plot_left - 5.0, 16.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{temp_tick}C",
+            )
+
+        step = self.grid_step_sec
+        offset = 0.0
+        while offset <= self.window_sec + 0.001:
+            x_pos = map_x(t_right - offset)
+            painter.setPen(grid_pen)
+            painter.drawLine(QPointF(x_pos, plot_top), QPointF(x_pos, plot_bottom))
+            painter.setPen(text_pen)
+            label = "now" if offset == 0.0 else f"-{int(offset)}s"
+            align = Qt.AlignmentFlag.AlignRight if offset == 0.0 else Qt.AlignmentFlag.AlignHCenter
+            lbl_x = x_pos - 44.0 if offset == 0.0 else x_pos - 22.0
+            painter.drawText(
+                QRectF(lbl_x, plot_bottom + 2.0, 44.0, 16.0),
+                align | Qt.AlignmentFlag.AlignTop,
+                label,
+            )
+            offset += step
+
+        # 3. Alarm limit line & temperature curve (clipped to plot area)
+        painter.save()
+        painter.setClipRect(plot_rect)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._paint_curves(painter, palette, t_left, t_right, map_x, map_y)
+        painter.restore()
+
+        # 4. Crisp plot frame border
+        painter.setPen(QPen(palette["border"], 1.0))
+        painter.drawRect(plot_rect)
+
+    def _paint_alarm_bands(self, painter, palette, t_left, t_right, plot_top, plot_h, map_x):
+        if not self.points:
+            return
+
+        # Build visible (t_start, t_end, is_alarm) runs and merge adjacent identical states
+        runs = []
+        pts = self.points
+        n = len(pts)
+
+        for idx in range(n):
+            ts0, temp0, lim0 = pts[idx]
+            ts1 = pts[idx + 1][0] if idx + 1 < n else t_right
+            if ts1 <= t_left or ts0 >= t_right:
+                continue
+
+            seg_start = max(ts0, t_left)
+            seg_end = min(ts1, t_right)
+            if seg_end <= seg_start:
+                continue
+
+            is_alarm = temp0 >= lim0
+            if runs and runs[-1][2] == is_alarm and abs(runs[-1][1] - seg_start) < 1e-6:
+                runs[-1][1] = seg_end
+            else:
+                runs.append([seg_start, seg_end, is_alarm])
+
+        for seg_start, seg_end, is_alarm in runs:
+            x0 = map_x(seg_start)
+            x1 = map_x(seg_end)
+            color = palette["alarm_band"] if is_alarm else palette["ok_band"]
+            painter.fillRect(QRectF(x0, plot_top, max(1.0, x1 - x0), plot_h), color)
+
+    def _paint_curves(self, painter, palette, t_left, t_right, map_x, map_y):
+        limit_pen = QPen(palette["limit_line"], 1.6, Qt.PenStyle.DashLine)
+        temp_pen = QPen(palette["temp_line"], 2.0)
+
+        if not self.points:
+            y_lim = map_y(self.alarm_limit)
+            painter.setPen(limit_pen)
+            painter.drawLine(QPointF(map_x(t_left), y_lim), QPointF(map_x(t_right), y_lim))
+            return
+
+        temp_path = QPainterPath()
+        limit_path = QPainterPath()
+        started = False
+
+        # Find first index at or just before t_left for continuous edge entry
+        pts = self.points
+        start_idx = 0
+        for idx, pt in enumerate(pts):
+            if pt[0] >= t_left:
+                start_idx = max(0, idx - 1)
+                break
+        else:
+            start_idx = len(pts) - 1
+
+        last_pt = None
+        for idx in range(start_idx, len(pts)):
+            ts, temp_val, lim_val = pts[idx]
+            x = map_x(ts)
+            y_t = map_y(temp_val)
+            y_l = map_y(lim_val)
+
+            if not started:
+                temp_path.moveTo(x, y_t)
+                limit_path.moveTo(x, y_l)
+                started = True
+            else:
+                temp_path.lineTo(x, y_t)
+                limit_path.lineTo(x, y_l)
+            last_pt = (ts, temp_val, lim_val)
+
+        # Extend current values smoothly to the right edge ('now')
+        if started and last_pt is not None and last_pt[0] < t_right:
+            x_now = map_x(t_right)
+            temp_path.lineTo(x_now, map_y(last_pt[1]))
+            limit_path.lineTo(x_now, map_y(self.alarm_limit))
+
+        painter.setPen(limit_pen)
+        painter.drawPath(limit_path)
+
+        painter.setPen(temp_pen)
+        painter.drawPath(temp_path)
+
+        # Highlight newest measurement on the right edge
+        if last_pt is not None:
+            x_dot = map_x(t_right)
+            y_dot = map_y(last_pt[1])
+            painter.setBrush(palette["temp_line"])
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPointF(x_dot, y_dot), 3.5, 3.5)
+
+
+# =============================================================================
+# 3. Temperature Panel UI Tonic (Hosts live stats, scrolling graph & alarm slider)
+# =============================================================================
+class TemperaturePanelTonic(ttPysideTonic):
+    expected_widgets = {
+        "lbl_temp": QLabel,
+        "lbl_avg": QLabel,
+        "lbl_alarm": QLabel,
+        "lbl_limit": QLabel,
+        "sld_limit": QSlider,
+    }
+
+    class View(QGroupBox):
+        def __init__(self, parent=None):
+            super().__init__("Live Reactor Telemetry (Background Catalyst)", parent)
+            layout = QVBoxLayout(self)
+
+            top_row = QHBoxLayout()
+            self.lbl_temp = QLabel("Temp: --.- C", self)
+            self.lbl_avg = QLabel("Avg (20): --.- C", self)
+            self.lbl_alarm = QLabel("OK", self)
+            self.lbl_alarm.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lbl_alarm.setFixedWidth(110)
+
+            top_row.addWidget(self.lbl_temp)
+            top_row.addWidget(self.lbl_avg)
+            top_row.addStretch()
+            top_row.addWidget(self.lbl_alarm)
+
+            # Nested child UI Tonic view directly under the temperature row
+            self.temp_graph = TemperatureGraphTonic.get_view(self, name="TempGraph")
+
+            limit_row = QHBoxLayout()
+            self.lbl_limit = QLabel("Alarm limit: 65 C", self)
+            self.sld_limit = QSlider(Qt.Orientation.Horizontal, self)
+            self.sld_limit.setRange(35, 90)
+            self.sld_limit.setValue(65)
+
+            limit_row.addWidget(self.lbl_limit)
+            limit_row.addWidget(self.sld_limit)
+
+            layout.addLayout(top_row)
+            layout.addWidget(self.temp_graph)
+            layout.addLayout(limit_row)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.temp_node = self.store.at("sensor/temp")
+        self.limit_node = self.store.at("sensor/limit")
+        self.log_node = self.store.at("log/event")
+        self.alarm_limit = 65.0
+        self.last_temp = 24.0
+        self.in_alarm = False
+
+    def ttse__on_start(self):
+        self.alarm_limit = float(self.view.sld_limit.value())
+        self.limit_node.set(self.alarm_limit)
+        self._update_alarm_badge()
+
+        # Pull sensor stream at 4 Hz with a 20-sample sliding window for numeric readouts
+        ttStoreCollector(
+            self.temp_node,
+            name="temp_feed",
+            pulse=True,
+            mode="periodic",
+            interval=0.25,
+            maxlen=20,
+            drain=False,
+            only_if_changed=True,
+            trigger_now=True,
+        )
+
+    def ttqt__sld_limit__valueChanged(self, value: int):
+        self.alarm_limit = float(value)
+        self.view.lbl_limit.setText(f"Alarm limit: {value} C")
+        self.limit_node.set(self.alarm_limit)
+        self._update_alarm_badge()
+
+    def ttse__on_store_temp_feed(self, parcel: ttStoreParcel):
+        if parcel.val is None:
+            return
+
+        self.last_temp = float(parcel.val)
+        avg_val = parcel.avg(window=20)
+        if avg_val is None:
+            avg_val = self.last_temp
+
+        self.view.lbl_temp.setText(f"Temp: {self.last_temp:5.1f} C")
+        self.view.lbl_avg.setText(f"Avg (20): {avg_val:5.1f} C")
+        self._update_alarm_badge()
+
+    def _update_alarm_badge(self):
+        is_high = self.last_temp >= self.alarm_limit
+        if is_high:
+            self.view.lbl_alarm.setText("OVER LIMIT")
+            self.view.lbl_alarm.setStyleSheet(
+                "background: #c93c37; color: #ffffff; font-weight: bold; "
+                "border-radius: 4px; padding: 4px 8px;"
+            )
+            if not self.in_alarm:
+                self.in_alarm = True
+                self.log_node.set(
+                    f"ALARM: Temperature {self.last_temp:.1f} C exceeded "
+                    f"limit {self.alarm_limit:.0f} C"
+                )
+        else:
+            self.view.lbl_alarm.setText("NORMAL")
+            self.view.lbl_alarm.setStyleSheet(
+                "background: #2f855a; color: #ffffff; font-weight: bold; "
+                "border-radius: 4px; padding: 4px 8px;"
+            )
+            if self.in_alarm:
+                self.in_alarm = False
+                self.log_node.set(
+                    f"Temperature returned to normal ({self.last_temp:.1f} C)"
+                )
+
+
+# =============================================================================
+# 4. Batch Process Panel UI Tonic (State-driven buttons & non-blocking timer)
+# =============================================================================
+class BatchPanelTonic(ttPysideTonic):
+    expected_widgets = {
+        "lbl_state": QLabel,
+        "progress_bar": QProgressBar,
+        "btn_start": QPushButton,
+        "btn_pause": QPushButton,
+        "btn_stop": QPushButton,
+    }
+
+    class View(QGroupBox):
+        def __init__(self, parent=None):
+            super().__init__("Batch Brewer (State Machine)", parent)
+            layout = QVBoxLayout(self)
+
+            self.lbl_state = QLabel("State: IDLE", self)
+            self.progress_bar = QProgressBar(self)
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+
+            btn_row = QHBoxLayout()
+            self.btn_start = QPushButton("Start Batch", self)
+            self.btn_pause = QPushButton("Pause", self)
+            self.btn_stop = QPushButton("Stop", self)
+
+            btn_row.addWidget(self.btn_start)
+            btn_row.addWidget(self.btn_pause)
+            btn_row.addWidget(self.btn_stop)
+
+            layout.addWidget(self.lbl_state)
+            layout.addWidget(self.progress_bar)
+            layout.addLayout(btn_row)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.state_node = self.store.at("batch/state")
+        self.log_node = self.store.at("log/event")
+        self.progress = 0
+
+    def ttse__on_start(self):
+        ttTimerRepeat(seconds=0.1, name="tick")
+        self.to_state("idle")
+
+    def ttse_idle__on_enter(self):
+        self.progress = 0
+        self.view.progress_bar.setValue(0)
+        self.view.lbl_state.setText("State: IDLE")
+        self.view.btn_start.setText("Start Batch")
+        self.view.btn_start.setEnabled(True)
+        self.view.btn_pause.setEnabled(False)
+        self.view.btn_stop.setEnabled(False)
+        self.state_node.set("idle")
+
+    def ttqt_idle__btn_start__clicked(self):
+        self.log_node.set("Batch started")
+        self.to_state("running")
+
+    def ttse_running__on_enter(self):
+        self.view.lbl_state.setText("State: RUNNING")
+        self.view.btn_start.setEnabled(False)
+        self.view.btn_pause.setEnabled(True)
+        self.view.btn_stop.setEnabled(True)
+        self.state_node.set("running")
+
+    def ttse_running__on_tmr_tick(self):
+        self.progress += 2
+        if self.progress >= 100:
+            self.view.progress_bar.setValue(100)
+            self.log_node.set("Batch completed successfully (100%)")
+            self.to_state("idle")
+            return
+
+        self.view.progress_bar.setValue(self.progress)
+
+    def ttqt_running__btn_pause__clicked(self):
+        self.log_node.set(f"Batch paused at {self.progress}%")
+        self.to_state("paused")
+
+    def ttqt_running__btn_stop__clicked(self):
+        self.log_node.set(f"Batch aborted at {self.progress}%")
+        self.to_state("idle")
+
+    def ttse_paused__on_enter(self):
+        self.view.lbl_state.setText(f"State: PAUSED ({self.progress}%)")
+        self.view.btn_start.setText("Resume")
+        self.view.btn_start.setEnabled(True)
+        self.view.btn_pause.setEnabled(False)
+        self.view.btn_stop.setEnabled(True)
+        self.state_node.set("paused")
+
+    def ttqt_paused__btn_start__clicked(self):
+        self.log_node.set("Batch resumed")
+        self.to_state("running")
+
+    def ttqt_paused__btn_stop__clicked(self):
+        self.log_node.set("Paused batch reset to idle")
+        self.to_state("idle")
+
+
+# =============================================================================
+# 5. Main Window Tonic (Hosts child views, theme toggle & safe close guard)
+# =============================================================================
+class MainWindowTonic(ttPysideTonic):
+    expected_widgets = {
+        "lbl_warning": QLabel,
+        "log_box": QPlainTextEdit,
+        "btn_theme": QPushButton,
+        "btn_quit": QPushButton,
+    }
+
+    class View(QMainWindow):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setWindowTitle("TaskTonic v0.3 - PySide6 Lab Demo 2 (Live Trend)")
+            self.resize(580, 660)
+
+            central = QWidget(self)
+            layout = QVBoxLayout(central)
+
+            self.lbl_warning = QLabel("", self)
+            self.lbl_warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lbl_warning.setStyleSheet(
+                "background: #b7791f; color: #ffffff; font-weight: bold; "
+                "border-radius: 4px; padding: 6px;"
+            )
+            self.lbl_warning.hide()
+
+            self.temp_panel = TemperaturePanelTonic.get_view(central, name="TempPanel")
+            self.batch_panel = BatchPanelTonic.get_view(central, name="BatchPanel")
+
+            self.log_box = QPlainTextEdit(self)
+            self.log_box.setReadOnly(True)
+            self.log_box.setMaximumBlockCount(200)
+
+            footer = QHBoxLayout()
+            self.btn_theme = QPushButton("Switch to Dark Theme", self)
+            self.btn_quit = QPushButton("Quit", self)
+            footer.addWidget(self.btn_theme)
+            footer.addStretch()
+            footer.addWidget(self.btn_quit)
+
+            layout.addWidget(self.lbl_warning)
+            layout.addWidget(self.temp_panel)
+            layout.addWidget(self.batch_panel)
+            layout.addWidget(self.log_box)
+            layout.addLayout(footer)
+
+            self.setCentralWidget(central)
+            self.setStyleSheet(THEMES["light"])
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.theme_node = self.store.at("ui/theme")
+        self.theme = "light"
+        self._close_timer = None
+
+    def ttse__on_start(self):
+        self.theme_node.set(self.theme)
+        self.to_state("clean")
+
+        ttStoreWatch(
+            self.store.at("batch/state"),
+            name="batch_state",
+            trigger_now=True,
+        )
+        ttStoreWatch(
+            self.store.at("log/event"),
+            name="log_event",
+            pulse=True,
+        )
+
+        self._tts__present()
+
+    def _tts__present(self):
+        self._append_log(
+            "Lab UI ready. Start a batch, adjust the alarm slider, "
+            "or zoom the trend (15s / 45s / 120s)."
+        )
+        self.view.show()
+
+    def ttse__on_store_batch_state(self, parcel: ttStoreParcel):
+        if parcel.val == "running":
+            self.to_state("busy")
+        else:
+            self.to_state("clean")
+
+    def ttse__on_store_log_event(self, parcel: ttStoreParcel):
+        if parcel.val:
+            self._append_log(str(parcel.val))
+
+    def ttqt__btn_theme__clicked(self):
+        if self.theme == "light":
+            self.theme = "dark"
+            self.view.btn_theme.setText("Switch to Light Theme")
+        else:
+            self.theme = "light"
+            self.view.btn_theme.setText("Switch to Dark Theme")
+
+        self.view.setUpdatesEnabled(False)
+        self.view.setStyleSheet(THEMES[self.theme])
+        self.theme_node.set(self.theme)
+        self.view.setUpdatesEnabled(True)
+
+    def ttqt__btn_quit__clicked(self):
+        self.view.close()
+
+    def ttse_clean__on_enter(self):
+        self.view.lbl_warning.hide()
+
+    def ttse_busy__on_enter(self):
+        self.view.lbl_warning.hide()
+
+    def ttse_busy__on_close_event(self):
+        self._append_log("Close intercepted: batch is running.")
+        self.to_state("confirm_close")
+
+    def ttse_confirm_close__on_enter(self):
+        self.view.lbl_warning.setText(
+            "Batch is still running! Click Close again within 3s to force exit."
+        )
+        self.view.lbl_warning.show()
+        self._close_timer = ttTimerSingleShot(seconds=3.0, name="close_timeout")
+
+    def ttse_confirm_close__on_close_event(self):
+        self.finish()
+
+    def ttse_confirm_close__on_tmr_close_timeout(self):
+        self.to_state("busy")
+
+    def ttse_confirm_close__on_exit(self):
+        if self._close_timer is not None:
+            self._close_timer.stop()
+            self._close_timer = None
+
+    def _append_log(self, message: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.view.log_box.appendPlainText(f"[{ts}] {message}")
+
+
+# =============================================================================
+# 6. Application Formula
+# =============================================================================
+class LabDemo2App(ttFormula):
+    _tt_flavor = {
+        "catalyst": {
+            "name": "MainCatalyst",
+            "type": ttPysideCatalyst,
+            "shutdown_mode": ttShutdownMode.DEPLETING,
+        },
+    }
+
+    def creating_formula(self):
+        return {
+            "tasktonic/project/name": "PYSIDE LAB DEMO 2",
+            "tasktonic/distiller": "logging",
+            "tasktonic/distiller/output": "screen_text",
+            "tasktonic/distiller/log_default": "QUIET",
+        }
+
+    def creating_starting_tonics(self):
+        SensorSimulator(name="SensorSim")
+        MainWindowTonic(name="MainWin", crucial=True)
+
+
+if __name__ == "__main__":
+    LabDemo2App.brew().sparkle()
+```
+
+## `File: examples/ui_tkinter_demo.py`
+```python
+# examples/demo_tkinter_lab.py
+from datetime import datetime
+import random
+import tkinter as tk
+from tkinter import ttk
+
+from TaskTonic import (
+    ttFormula,
+    ttShutdownMode,
+    ttStore,
+    ttStoreCollector,
+    ttStoreParcel,
+    ttStoreWatch,
+    ttTimerRepeat,
+    ttTimerSingleShot,
+    ttTonic,
+)
+from TaskTonic.ttCraft.ttTkInter import ttTkinterCatalyst, ttTkinterTonic
+
+
+THEMES = {
+    "light": {
+        "bg": "#f4f6f8",
+        "fg": "#1d242b",
+        "btn_bg": "#ffffff",
+        "btn_active": "#e8eef5",
+        "btn_disabled_fg": "#9aa5b1",
+        "border": "#cfd8e3",
+        "log_bg": "#ffffff",
+        "log_fg": "#1d242b",
+        "trough": "#dde4ec",
+    },
+    "dark": {
+        "bg": "#1c2128",
+        "fg": "#e6edf3",
+        "btn_bg": "#2d333b",
+        "btn_active": "#373e47",
+        "btn_disabled_fg": "#636e7b",
+        "border": "#373e47",
+        "log_bg": "#14181d",
+        "log_fg": "#e6edf3",
+        "trough": "#2d333b",
+    },
+}
+
+
+# =============================================================================
+# 1. Background Worker Tonic (100% Identical to the PySide6 Demo)
+# =============================================================================
+class SensorSimulator(ttTonic):
+    """Simulates a 10 Hz temperature sensor on a dedicated background Catalyst."""
+
+    _tt_flavor = {
+        "catalyst": {
+            "name": "SensorCatalyst",
+            "shutdown_mode": ttShutdownMode.DEPLETING,
+        },
+    }
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.temp_node = self.store.at("sensor/temp")
+        self.batch_state_node = self.store.at("batch/state")
+        self.current_temp = 24.0
+
+    def ttse__on_start(self):
+        self.temp_node.set(self.current_temp)
+        ttTimerRepeat(seconds=0.1, name="sample")
+
+    def ttse__on_tmr_sample(self):
+        batch_state = self.batch_state_node.get(default="idle")
+        if batch_state == "running":
+            target = 78.0
+            step = 0.65
+        elif batch_state == "paused":
+            target = 45.0
+            step = 0.25
+        else:
+            target = 24.0
+            step = 0.50
+
+        delta = (target - self.current_temp) * 0.08
+        noise = random.uniform(-0.35, 0.35)
+        self.current_temp = max(18.0, min(95.0, self.current_temp + delta + noise * step))
+        self.temp_node.set(round(self.current_temp, 2))
+
+
+# =============================================================================
+# 2. Temperature Panel UI Tonic (Throttled telemetry via ttStoreCollector)
+# =============================================================================
+class TemperaturePanelTonic(ttTkinterTonic):
+    expected_widgets = {
+        "lbl_temp": ttk.Label,
+        "lbl_avg": ttk.Label,
+        "lbl_alarm": tk.Label,
+        "lbl_limit": ttk.Label,
+        "sld_limit": tk.Scale,
+    }
+
+    class View(ttk.LabelFrame):
+        def __init__(self, parent=None):
+            super().__init__(
+                parent,
+                text="Live Reactor Telemetry (Background Catalyst)",
+                padding=10,
+            )
+            top_row = ttk.Frame(self)
+            top_row.pack(fill="x", pady=(0, 8))
+
+            self.lbl_temp = ttk.Label(top_row, text="Temp: --.- C")
+            self.lbl_temp.pack(side="left", padx=(0, 14))
+
+            self.lbl_avg = ttk.Label(top_row, text="Avg (20): --.- C")
+            self.lbl_avg.pack(side="left")
+
+            self.lbl_alarm = tk.Label(
+                top_row,
+                text="NORMAL",
+                width=12,
+                font=("TkDefaultFont", 9, "bold"),
+                pady=3,
+            )
+            self.lbl_alarm.pack(side="right")
+
+            limit_row = ttk.Frame(self)
+            limit_row.pack(fill="x")
+
+            self.lbl_limit = ttk.Label(limit_row, text="Alarm limit: 65 C", width=18)
+            self.lbl_limit.pack(side="left")
+
+            self.sld_limit = tk.Scale(
+                limit_row,
+                from_=35,
+                to=90,
+                orient="horizontal",
+                showvalue=False,
+                highlightthickness=0,
+            )
+            self.sld_limit.set(65)
+            self.sld_limit.pack(side="left", fill="x", expand=True)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.temp_node = self.store.at("sensor/temp")
+        self.limit_node = self.store.at("sensor/limit")
+        self.log_node = self.store.at("log/event")
+        self.alarm_limit = 65.0
+        self.last_temp = 24.0
+        self.in_alarm = False
+
+    def ttse__on_start(self):
+        self.alarm_limit = float(self.view.sld_limit.get())
+        self.limit_node.set(self.alarm_limit)
+        self._update_alarm_badge()
+
+        # Pull sensor stream at 4 Hz with a 20-sample sliding window
+        ttStoreCollector(
+            self.temp_node,
+            name="temp_feed",
+            pulse=True,
+            mode="periodic",
+            interval=0.25,
+            maxlen=20,
+            drain=False,
+            only_if_changed=True,
+            trigger_now=True,
+        )
+
+    def tttk__sld_limit__command(self, value: str):
+        limit_int = int(round(float(value)))
+        self.alarm_limit = float(limit_int)
+        self.view.lbl_limit.configure(text=f"Alarm limit: {limit_int} C")
+        self.limit_node.set(self.alarm_limit)
+        self._update_alarm_badge()
+
+    def ttse__on_store_temp_feed(self, parcel: ttStoreParcel):
+        if parcel.val is None:
+            return
+
+        self.last_temp = float(parcel.val)
+        avg_val = parcel.avg(window=20)
+        if avg_val is None:
+            avg_val = self.last_temp
+
+        self.view.lbl_temp.configure(text=f"Temp: {self.last_temp:5.1f} C")
+        self.view.lbl_avg.configure(text=f"Avg (20): {avg_val:5.1f} C")
+        self._update_alarm_badge()
+
+    def _update_alarm_badge(self):
+        is_high = self.last_temp >= self.alarm_limit
+        if is_high:
+            self.view.lbl_alarm.configure(
+                text="OVER LIMIT",
+                bg="#c93c37",
+                fg="#ffffff",
+            )
+            if not self.in_alarm:
+                self.in_alarm = True
+                self.log_node.set(
+                    f"ALARM: Temperature {self.last_temp:.1f} C exceeded "
+                    f"limit {self.alarm_limit:.0f} C"
+                )
+        else:
+            self.view.lbl_alarm.configure(
+                text="NORMAL",
+                bg="#2f855a",
+                fg="#ffffff",
+            )
+            if self.in_alarm:
+                self.in_alarm = False
+                self.log_node.set(
+                    f"Temperature returned to normal ({self.last_temp:.1f} C)"
+                )
+
+
+# =============================================================================
+# 3. Batch Process Panel UI Tonic (State-driven buttons & non-blocking timer)
+# =============================================================================
+class BatchPanelTonic(ttTkinterTonic):
+    expected_widgets = {
+        "lbl_state": ttk.Label,
+        "progress_bar": ttk.Progressbar,
+        "btn_start": ttk.Button,
+        "btn_pause": ttk.Button,
+        "btn_stop": ttk.Button,
+    }
+
+    class View(ttk.LabelFrame):
+        def __init__(self, parent=None):
+            super().__init__(parent, text="Batch Brewer (State Machine)", padding=10)
+
+            self.lbl_state = ttk.Label(self, text="State: IDLE")
+            self.lbl_state.pack(anchor="w", pady=(0, 6))
+
+            self.progress_bar = ttk.Progressbar(
+                self,
+                orient="horizontal",
+                mode="determinate",
+                maximum=100,
+                value=0,
+            )
+            self.progress_bar.pack(fill="x", pady=(0, 8))
+
+            btn_row = ttk.Frame(self)
+            btn_row.pack(fill="x")
+
+            self.btn_start = ttk.Button(btn_row, text="Start Batch")
+            self.btn_pause = ttk.Button(btn_row, text="Pause")
+            self.btn_stop = ttk.Button(btn_row, text="Stop")
+
+            self.btn_start.pack(side="left", expand=True, fill="x", padx=(0, 6))
+            self.btn_pause.pack(side="left", expand=True, fill="x", padx=(0, 6))
+            self.btn_stop.pack(side="left", expand=True, fill="x")
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.state_node = self.store.at("batch/state")
+        self.log_node = self.store.at("log/event")
+        self.progress = 0
+
+    def ttse__on_start(self):
+        ttTimerRepeat(seconds=0.1, name="tick")
+        self.to_state("idle")
+
+    # --- State: IDLE ---
+    def ttse_idle__on_enter(self):
+        self.progress = 0
+        self.view.progress_bar.configure(value=0)
+        self.view.lbl_state.configure(text="State: IDLE")
+        self.view.btn_start.configure(text="Start Batch", state="normal")
+        self.view.btn_pause.configure(state="disabled")
+        self.view.btn_stop.configure(state="disabled")
+        self.state_node.set("idle")
+
+    def tttk_idle__btn_start__command(self):
+        self.log_node.set("Batch started")
+        self.to_state("running")
+
+    # --- State: RUNNING ---
+    def ttse_running__on_enter(self):
+        self.view.lbl_state.configure(text="State: RUNNING")
+        self.view.btn_start.configure(state="disabled")
+        self.view.btn_pause.configure(state="normal")
+        self.view.btn_stop.configure(state="normal")
+        self.state_node.set("running")
+
+    def ttse_running__on_tmr_tick(self):
+        self.progress += 2
+        if self.progress >= 100:
+            self.view.progress_bar.configure(value=100)
+            self.log_node.set("Batch completed successfully (100%)")
+            self.to_state("idle")
+            return
+
+        self.view.progress_bar.configure(value=self.progress)
+
+    def tttk_running__btn_pause__command(self):
+        self.log_node.set(f"Batch paused at {self.progress}%")
+        self.to_state("paused")
+
+    def tttk_running__btn_stop__command(self):
+        self.log_node.set(f"Batch aborted at {self.progress}%")
+        self.to_state("idle")
+
+    # --- State: PAUSED ---
+    def ttse_paused__on_enter(self):
+        self.view.lbl_state.configure(text=f"State: PAUSED ({self.progress}%)")
+        self.view.btn_start.configure(text="Resume", state="normal")
+        self.view.btn_pause.configure(state="disabled")
+        self.view.btn_stop.configure(state="normal")
+        self.state_node.set("paused")
+
+    def tttk_paused__btn_start__command(self):
+        self.log_node.set("Batch resumed")
+        self.to_state("running")
+
+    def tttk_paused__btn_stop__command(self):
+        self.log_node.set("Paused batch reset to idle")
+        self.to_state("idle")
+
+
+# =============================================================================
+# 4. Main Window Tonic (Hosts child views, theme toggle & safe close guard)
+# =============================================================================
+class MainWindowTonic(ttTkinterTonic):
+    expected_widgets = {
+        "lbl_warning": tk.Label,
+        "log_box": tk.Text,
+        "btn_theme": ttk.Button,
+        "btn_quit": ttk.Button,
+    }
+
+    class View(tk.Toplevel):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            # Keep hidden during construction so _tts__present() shows the ready UI cleanly
+            self.withdraw()
+            self.title("TaskTonic v0.3 - Tkinter Lab Demo")
+            self.geometry("540x500")
+            self.minsize(480, 440)
+
+            self.style = ttk.Style(self)
+            self.style.theme_use("clam")
+
+            self.container = ttk.Frame(self, padding=12)
+            self.container.pack(fill="both", expand=True)
+
+            self.lbl_warning = tk.Label(
+                self.container,
+                text="",
+                bg="#b7791f",
+                fg="#ffffff",
+                font=("TkDefaultFont", 9, "bold"),
+                pady=6,
+            )
+
+            self.temp_panel = TemperaturePanelTonic.get_view(
+                self.container,
+                name="TempPanel",
+            )
+            self.temp_panel.pack(fill="x", pady=(0, 10))
+
+            self.batch_panel = BatchPanelTonic.get_view(
+                self.container,
+                name="BatchPanel",
+            )
+            self.batch_panel.pack(fill="x", pady=(0, 10))
+
+            self.log_box = tk.Text(
+                self.container,
+                height=8,
+                state="disabled",
+                wrap="word",
+                relief="solid",
+                borderwidth=1,
+            )
+            self.log_box.pack(fill="both", expand=True, pady=(0, 10))
+
+            footer = ttk.Frame(self.container)
+            footer.pack(fill="x")
+
+            self.btn_theme = ttk.Button(footer, text="Switch to Dark Theme")
+            self.btn_theme.pack(side="left")
+
+            self.btn_quit = ttk.Button(footer, text="Quit")
+            self.btn_quit.pack(side="right")
+
+            self.apply_theme("light")
+
+        def apply_theme(self, theme_name: str):
+            pal = THEMES[theme_name]
+            self.configure(bg=pal["bg"])
+
+            self.style.configure("TFrame", background=pal["bg"])
+            self.style.configure("TLabel", background=pal["bg"], foreground=pal["fg"])
+            self.style.configure(
+                "TLabelframe",
+                background=pal["bg"],
+                bordercolor=pal["border"],
+            )
+            self.style.configure(
+                "TLabelframe.Label",
+                background=pal["bg"],
+                foreground=pal["fg"],
+            )
+            self.style.configure(
+                "TButton",
+                background=pal["btn_bg"],
+                foreground=pal["fg"],
+                bordercolor=pal["border"],
+                padding=(10, 5),
+            )
+            self.style.map(
+                "TButton",
+                background=[("active", pal["btn_active"])],
+                foreground=[("disabled", pal["btn_disabled_fg"])],
+            )
+            self.style.configure(
+                "Horizontal.TProgressbar",
+                troughcolor=pal["trough"],
+                bordercolor=pal["border"],
+                background="#3182ce",
+            )
+
+            self.log_box.configure(
+                bg=pal["log_bg"],
+                fg=pal["log_fg"],
+                insertbackground=pal["log_fg"],
+                highlightbackground=pal["border"],
+            )
+            self.temp_panel.sld_limit.configure(
+                bg=pal["bg"],
+                troughcolor=pal["trough"],
+                activebackground=pal["btn_active"],
+            )
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.store = ttStore("lab")
+        self.theme = "light"
+        self._close_timer = None
+
+    def ttse__on_start(self):
+        self.to_state("clean")
+
+        ttStoreWatch(
+            self.store.at("batch/state"),
+            name="batch_state",
+            trigger_now=True,
+        )
+        ttStoreWatch(
+            self.store.at("log/event"),
+            name="log_event",
+            pulse=True,
+        )
+
+        # FIFO: runs after child panels completed startup and initial sync
+        self._tts__present()
+
+    def _tts__present(self):
+        self._append_log("Lab UI ready. Start a batch to watch the reactor heat up.")
+        self.view.deiconify()
+
+    def ttse__on_store_batch_state(self, parcel: ttStoreParcel):
+        if parcel.val == "running":
+            self.to_state("busy")
+        else:
+            self.to_state("clean")
+
+    def ttse__on_store_log_event(self, parcel: ttStoreParcel):
+        if parcel.val:
+            self._append_log(str(parcel.val))
+
+    def tttk__btn_theme__command(self):
+        if self.theme == "light":
+            self.theme = "dark"
+            self.view.btn_theme.configure(text="Switch to Light Theme")
+        else:
+            self.theme = "light"
+            self.view.btn_theme.configure(text="Switch to Dark Theme")
+
+        self.view.apply_theme(self.theme)
+
+    def tttk__btn_quit__command(self):
+        # Route Quit button through the same close guard as WM_DELETE_WINDOW
+        self.request_close()
+
+    # --- Non-blocking close guard when a batch is active ---
+    def ttse_clean__on_enter(self):
+        self.view.lbl_warning.pack_forget()
+
+    def ttse_busy__on_enter(self):
+        self.view.lbl_warning.pack_forget()
+
+    def ttse_busy__on_close_event(self):
+        self._append_log("Close intercepted: batch is running.")
+        self.to_state("confirm_close")
+
+    def ttse_confirm_close__on_enter(self):
+        self.view.lbl_warning.configure(
+            text="Batch is still running! Click Close again within 3s to force exit."
+        )
+        self.view.lbl_warning.pack(fill="x", before=self.view.temp_panel, pady=(0, 8))
+        self._close_timer = ttTimerSingleShot(seconds=3.0, name="close_timeout")
+
+    def ttse_confirm_close__on_close_event(self):
+        self.finish()
+
+    def ttse_confirm_close__on_tmr_close_timeout(self):
+        self.to_state("busy")
+
+    def ttse_confirm_close__on_exit(self):
+        if self._close_timer is not None:
+            self._close_timer.stop()
+            self._close_timer = None
+
+    def _append_log(self, message: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.view.log_box.configure(state="normal")
+        self.view.log_box.insert("end", f"[{ts}] {message}\n")
+        self.view.log_box.see("end")
+        self.view.log_box.configure(state="disabled")
+
+
+# =============================================================================
+# 5. Application Formula
+# =============================================================================
+class LabDemoTkApp(ttFormula):
+    _tt_flavor = {
+        "catalyst": {
+            "name": "MainCatalyst",
+            "type": ttTkinterCatalyst,
+            "shutdown_mode": ttShutdownMode.DEPLETING,
+        },
+    }
+
+    def creating_formula(self):
+        return {
+            "tasktonic/project/name": "TKINTER LAB DEMO",
+            "tasktonic/distiller": "logging",
+            "tasktonic/distiller/output": "screen_text",
+            "tasktonic/distiller/log_default": "QUIET",
+        }
+
+    def creating_starting_tonics(self):
+        SensorSimulator(name="SensorSim")
+        MainWindowTonic(name="MainWin", crucial=True)
+
+
+if __name__ == "__main__":
+    LabDemoTkApp.brew().sparkle()
+
+```
+
 ## `File: examples/core_demos/demo_distiller.py`
 ```python
 import time
@@ -2212,6 +4331,7 @@ def free_run():
 if __name__ == "__main__":
     run_integration_test()
     # free_run()
+
 ```
 
 ## `File: examples/core_demos/demo_distiller_placebo.py`
@@ -2413,6 +4533,7 @@ if __name__ == "__main__":
     ledger = ttLedger()
     print("Final Ledger State (Should be completely empty):")
     print(ledger.sdump())
+
 ```
 
 ## `File: examples/core_demos/settingup_an_app.py`
@@ -2502,6 +4623,7 @@ class MyTestApp(ttFormula):
 
 if __name__ == "__main__":
     app = MyTestApp()
+
 ```
 
 ## `File: examples/core_demos/simpel_coffee_machine.py`
@@ -2633,6 +4755,7 @@ class CoffeeShopApp(ttFormula):
 if __name__ == "__main__":
     # Bootstraps the ledger, creates the Main Catalyst, and starts the infinite processing loop.
     CoffeeShopApp().sparkle()
+
 ```
 
 ## `File: examples/core_demos/simple_machine_demo.py`
